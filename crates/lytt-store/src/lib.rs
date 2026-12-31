@@ -4,7 +4,9 @@
 use std::path::Path;
 
 use atlify_sync::{SqliteMigration, open_and_migrate};
-use lytt_proto::{AudioKind, PlaybackProgress, PlaybackQueue, PlaybackSession, Playlist, RepeatMode, TrackMeta};
+use lytt_proto::{
+    AudioKind, PlaybackProgress, PlaybackQueue, PlaybackSession, Playlist, RepeatMode, TrackMeta,
+};
 use rusqlite::{Connection, params};
 use thiserror::Error;
 

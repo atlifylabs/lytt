@@ -12,7 +12,12 @@ pub const APP_ID: &str = "com.atlify.lytt";
 pub const MINISIGN_PUBLIC_KEY: &str = "";
 
 pub fn update_config() -> AppUpdateConfig {
-    AppUpdateConfig::for_atlify_app("lytt", APP_ID, env!("CARGO_PKG_VERSION"), MINISIGN_PUBLIC_KEY)
+    AppUpdateConfig::for_atlify_app(
+        "lytt",
+        APP_ID,
+        env!("CARGO_PKG_VERSION"),
+        MINISIGN_PUBLIC_KEY,
+    )
 }
 
 #[derive(Clone)]
@@ -171,13 +176,11 @@ fn main() {
                     is_playing: false,
                     speed_label: "1.0x",
                     handoff_device: "Mudita Kompakt",
-                    queue: vec![
-                        QueueEntry {
-                            title: "Ready for local library",
-                            artist: "Syncs over /atlify/lytt/sync/1",
-                            duration: "0:00",
-                        },
-                    ],
+                    queue: vec![QueueEntry {
+                        title: "Ready for local library",
+                        artist: "Syncs over /atlify/lytt/sync/1",
+                        duration: "0:00",
+                    }],
                     active_idx: 0,
                 })
             }));
@@ -191,7 +194,10 @@ mod tests {
     #[test]
     fn updater_anchors_on_releases_atlify_com() {
         let cfg = update_config();
-        assert_eq!(cfg.manifest_url, "https://releases.atlify.com/lytt/latest.json");
+        assert_eq!(
+            cfg.manifest_url,
+            "https://releases.atlify.com/lytt/latest.json"
+        );
         assert_eq!(cfg.app_id, "com.atlify.lytt");
     }
 }
