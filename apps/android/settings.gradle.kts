@@ -18,6 +18,6 @@ rootProject.name = "lytt"
 include(":app")
 
 val localAtlifyAndroid = file("../../../android")
-if (localAtlifyAndroid.exists() && System.getenv("CI") == null) {
+if (localAtlifyAndroid.exists()) {
     includeBuild(localAtlifyAndroid)
 }
