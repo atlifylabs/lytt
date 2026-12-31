@@ -2,6 +2,9 @@
 
 A cross-device offline-first music and podcast player for native desktops, E-Ink phones, and standard Android devices.
 
+- **Website:** [atlify.com/lytt](https://atlify.com/lytt)
+- **License:** Apache-2.0
+
 *Lytt* means "listen" in Norwegian.
 
 ## What it does
