@@ -152,6 +152,10 @@ impl LyttNode {
         self.rt.block_on(self.node.stop());
     }
 
+    pub fn notify_network_change(&self) {
+        self.rt.block_on(self.node.network_change());
+    }
+
     pub fn get_sync_status(&self) -> FfiSyncStatus {
         self.node.status().into()
     }

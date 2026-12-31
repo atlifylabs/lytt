@@ -11,9 +11,13 @@ atlify-identity.workspace = true
 atlify-net.workspace = true
 blake3.workspace = true
 iroh.workspace = true
+iroh-mdns-address-lookup = "0.6"
 log.workspace = true
 lytt-proto.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -8,6 +8,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.media.MediaScannerConnection
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
 import android.os.IBinder
@@ -57,7 +60,10 @@ data class UiSyncState(
 class LyttSyncService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
     private var node: LyttNode? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -66,7 +72,9 @@ class LyttSyncService : Service() {
         activeService = this
         createChannel()
         startForeground(NOTIF_ID, buildNotification(0))
+        acquireMulticastLock()
         startIrohNode()
+        registerNetworkCallback()
         startStatusTicker()
     }
 
@@ -75,15 +83,19 @@ class LyttSyncService : Service() {
     }
 
     override fun onDestroy() {
+        unregisterNetworkCallback()
+        releaseMulticastLock()
         val n = node
         node = null
-        scope.launch {
-            runCatching {
-                n?.stopSync()
-                n?.close()
-            }
-        }
         scope.cancel()
+        if (n != null) {
+            Thread({
+                runCatching {
+                    n.stopSync()
+                    n.close()
+                }
+            }, "lytt-iroh-stop").start()
+        }
         if (activeService === this) activeService = null
         _syncState.value = _syncState.value.copy(
             running = false,
@@ -94,6 +106,47 @@ class LyttSyncService : Service() {
             pairingSecondsLeft = 0,
         )
         super.onDestroy()
+    }
+
+    private fun acquireMulticastLock() {
+        runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val lock = wm?.createMulticastLock("lytt-iroh-mdns")
+            lock?.setReferenceCounted(false)
+            lock?.acquire()
+            multicastLock = lock
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        runCatching {
+            multicastLock?.let { if (it.isHeld) it.release() }
+        }
+        multicastLock = null
+    }
+
+    private fun registerNetworkCallback() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                scope.launch { runCatching { node?.notifyNetworkChange() } }
+            }
+
+            override fun onLost(network: Network) {
+                scope.launch { runCatching { node?.notifyNetworkChange() } }
+            }
+        }
+        if (runCatching { cm.registerDefaultNetworkCallback(cb) }.isSuccess) {
+            networkCallback = cb
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        runCatching {
+            getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
+        }
     }
 
     private fun startIrohNode() {

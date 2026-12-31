@@ -2481,7 +2481,7 @@ impl Inner {
 
     /// With the phone on the cable, get it ready to be reached over Wi-Fi.
     fn prepare_wifi(&self, adb: &Adb, info: &DeviceInfo) {
-        if !self.settings().wifi || info.over_wifi() {
+        if self.peer_transport.is_some() || !self.settings().wifi || info.over_wifi() {
             return;
         }
         let Some(ip) = adb.wifi_address(&info.serial) else {
@@ -2524,7 +2524,7 @@ impl Inner {
 
     /// Try the phone's Wi-Fi address now. Returns true if it answered.
     fn connect_over_wifi(&self) -> bool {
-        if !self.settings().wifi {
+        if self.peer_transport.is_some() || !self.settings().wifi {
             return false;
         }
         match (self.adb(), self.wifi_address()) {

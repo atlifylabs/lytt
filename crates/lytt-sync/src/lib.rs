@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -12,16 +13,27 @@ use anyhow::{Context, Result, anyhow, bail};
 use atlify_identity::{AtlifyTicket, IdentityKeypair, TicketKind, TicketPayload, now_epoch_ms};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, TransportAddr};
+use iroh_mdns_address_lookup::MdnsAddressLookup;
 use lytt_proto::{
     RemoteAudioFile, SYNC_ALPN, TrackMeta, WireRequest, WireResponse, decode_request,
     decode_response, encode_request, encode_response,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 /// Maximum single RPC payload (256 MiB for large podcast/audiobook MP3 transfers).
 const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
+/// Interval between background peer health checks and reconnect attempts.
+const MAINTAIN_INTERVAL: Duration = Duration::from_secs(20);
+/// Timeout for lightweight control RPCs (`Ping`, `Pair`).
+const PING_TIMEOUT: Duration = Duration::from_secs(15);
+/// Timeout for metadata RPCs (`ListFiles`, `DeleteFile`).
+const METADATA_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout for large audio file transfers (`PutFile`, `GetFile`).
+const TRANSFER_RPC_TIMEOUT: Duration = Duration::from_secs(300);
+/// Preferred fixed LAN UDP port for instant direct P2P reconnects (distinct from Skriv's 47921).
+pub const DEFAULT_LYTT_LAN_PORT: u16 = 47922;
 
 /// A paired peer persisted in `<data_dir>/paired_peers.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -30,6 +42,8 @@ pub struct PairedPeer {
     pub name: String,
     #[serde(default)]
     pub relay_url: Option<String>,
+    #[serde(default)]
+    pub direct_addrs: Vec<String>,
     pub paired_at_ms: u64,
     pub last_seen_ms: u64,
 }
@@ -131,19 +145,39 @@ pub fn missing_blob_hashes(local: &[TrackMeta], remote: &[TrackMeta]) -> Vec<[u8
         .collect()
 }
 
-/// Binds a persistent Iroh 1.7 endpoint advertising `/atlify/lytt/sync/1`.
+/// Binds a persistent Iroh 1.7 endpoint advertising `/atlify/lytt/sync/1` with mDNS LAN discovery.
 pub async fn bind_lytt_endpoint(
     key_path: &Path,
     local_only: bool,
     custom_relays: Option<&str>,
 ) -> Result<Endpoint> {
     let key = atlify_net::load_or_create_secret_key(key_path)?;
-    atlify_net::bind_endpoint(
-        key,
-        relay_mode(local_only, custom_relays),
-        vec![SYNC_ALPN.to_vec()],
-    )
-    .await
+    let mode = relay_mode(local_only, custom_relays);
+    bind_lytt_endpoint_with_mode(key, mode).await
+}
+
+async fn bind_lytt_endpoint_with_mode(key: iroh::SecretKey, mode: RelayMode) -> Result<Endpoint> {
+    let fixed_addr: std::net::SocketAddr = ([0, 0, 0, 0], DEFAULT_LYTT_LAN_PORT).into();
+    let fixed_builder = Endpoint::builder(iroh::endpoint::presets::N0)
+        .secret_key(key.clone())
+        .relay_mode(mode.clone())
+        .alpns(vec![SYNC_ALPN.to_vec()])
+        .address_lookup(MdnsAddressLookup::builder())
+        .clear_ip_transports()
+        .bind_addr(fixed_addr);
+    if let Ok(builder) = fixed_builder
+        && let Ok(ep) = builder.bind().await
+    {
+        return Ok(ep);
+    }
+    Endpoint::builder(iroh::endpoint::presets::N0)
+        .secret_key(key)
+        .relay_mode(mode)
+        .alpns(vec![SYNC_ALPN.to_vec()])
+        .address_lookup(MdnsAddressLookup::builder())
+        .bind()
+        .await
+        .context("failed to bind Iroh endpoint")
 }
 
 struct LivePeer {
@@ -152,6 +186,7 @@ struct LivePeer {
     direct: bool,
     free_bytes: Option<u64>,
     total_bytes: Option<u64>,
+    missed_pings: u8,
 }
 
 struct NodeInner {
@@ -162,11 +197,30 @@ struct NodeInner {
     endpoint_id: String,
     callback: Arc<dyn StorageCallback>,
     endpoint: RwLock<Option<Endpoint>>,
+    lifecycle_lock: AsyncMutex<()>,
+    in_flight_rpcs: AtomicUsize,
     direct_only: Mutex<bool>,
     pairing: Mutex<Option<ActivePairing>>,
     peers: Mutex<Vec<PairedPeer>>,
     live: Mutex<HashMap<String, LivePeer>>,
+    /// Direct socket address hints populated by `pair_with_ticket` or local tests.
+    peer_addr_hints: Mutex<HashMap<String, EndpointAddr>>,
     stop_notify: Notify,
+}
+
+struct InFlightGuard(Arc<NodeInner>);
+
+impl InFlightGuard {
+    fn enter(inner: &Arc<NodeInner>) -> Self {
+        inner.in_flight_rpcs.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(inner))
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.in_flight_rpcs.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl NodeInner {
@@ -193,6 +247,11 @@ impl NodeInner {
             existing.name = peer.name;
             if peer.relay_url.is_some() {
                 existing.relay_url = peer.relay_url;
+            }
+            for addr in peer.direct_addrs {
+                if !existing.direct_addrs.contains(&addr) {
+                    existing.direct_addrs.push(addr);
+                }
             }
             existing.last_seen_ms = peer.last_seen_ms;
         } else {
@@ -232,19 +291,72 @@ impl NodeInner {
         total_bytes: Option<u64>,
     ) {
         let direct = conn_is_direct(&conn);
+        let observed_ips: Vec<String> = conn
+            .paths()
+            .iter()
+            .filter_map(|p| match p.remote_addr() {
+                TransportAddr::Ip(sa) => Some(sa.to_string()),
+                _ => None,
+            })
+            .collect();
+        if !observed_ips.is_empty() {
+            let mut peers = self.peers.lock().unwrap();
+            if let Some(p) = peers.iter_mut().find(|p| p.endpoint_id == endpoint_id) {
+                let mut changed = false;
+                for ip in observed_ips {
+                    if !p.direct_addrs.contains(&ip) {
+                        p.direct_addrs.push(ip);
+                        changed = true;
+                    }
+                }
+                if p.direct_addrs.len() > 8 {
+                    let keep_from = p.direct_addrs.len() - 8;
+                    p.direct_addrs.drain(..keep_from);
+                    changed = true;
+                }
+                if changed {
+                    self.save_peers(&peers);
+                }
+            }
+        }
         let count = {
             let mut live = self.live.lock().unwrap();
             live.retain(|_, lp| lp.conn.close_reason().is_none());
+            let prev = live.get(&endpoint_id);
+            let merged_free = free_bytes.or_else(|| prev.and_then(|p| p.free_bytes));
+            let merged_total = total_bytes.or_else(|| prev.and_then(|p| p.total_bytes));
+            let merged_name = if name.trim().is_empty() {
+                prev.map(|p| p.name.clone())
+                    .unwrap_or_else(|| "Lytt device".to_string())
+            } else {
+                name
+            };
             live.insert(
                 endpoint_id,
                 LivePeer {
                     conn,
-                    name,
+                    name: merged_name,
                     direct,
-                    free_bytes,
-                    total_bytes,
+                    free_bytes: merged_free,
+                    total_bytes: merged_total,
+                    missed_pings: 0,
                 },
             );
+            live.len()
+        };
+        self.callback.on_connection_changed(count);
+    }
+
+    fn remove_live_if_same(&self, endpoint_id: &str, stable_id: usize) {
+        let count = {
+            let mut live = self.live.lock().unwrap();
+            if live
+                .get(endpoint_id)
+                .is_some_and(|lp| lp.conn.stable_id() == stable_id)
+                && let Some(lp) = live.remove(endpoint_id)
+            {
+                lp.conn.close(0u32.into(), b"stale");
+            }
             live.len()
         };
         self.callback.on_connection_changed(count);
@@ -335,10 +447,13 @@ impl LyttSyncNode {
                 endpoint_id,
                 callback,
                 endpoint: RwLock::new(None),
+                lifecycle_lock: AsyncMutex::new(()),
+                in_flight_rpcs: AtomicUsize::new(0),
                 direct_only: Mutex::new(false),
                 pairing: Mutex::new(None),
                 peers: Mutex::new(peers),
                 live: Mutex::new(HashMap::new()),
+                peer_addr_hints: Mutex::new(HashMap::new()),
                 stop_notify: Notify::new(),
             }),
         })
@@ -381,9 +496,37 @@ impl LyttSyncNode {
 
     /// Starts the Iroh 1.7 endpoint, accept loop, and background peer connector.
     pub async fn start(&self, direct_only: bool) -> Result<SyncStatus> {
-        self.stop().await;
+        let _guard = self.inner.lifecycle_lock.lock().await;
+        self.stop_locked().await;
         *self.inner.direct_only.lock().unwrap() = direct_only;
-        let ep = bind_lytt_endpoint(&self.inner.key_path(), direct_only, None).await?;
+        let mode = relay_mode(direct_only, None);
+        let mode_label = match &mode {
+            RelayMode::Disabled => "direct-only".to_string(),
+            RelayMode::Default => "n0-default".to_string(),
+            RelayMode::Staging => "n0-staging".to_string(),
+            RelayMode::Custom(map) => {
+                let urls: Vec<String> = map
+                    .urls::<Vec<_>>()
+                    .into_iter()
+                    .map(|u| u.to_string())
+                    .collect();
+                format!("custom({})", urls.join(","))
+            }
+        };
+        let key = atlify_net::load_or_create_secret_key(&self.inner.key_path())?;
+        let ep = bind_lytt_endpoint_with_mode(key, mode).await?;
+        let peer_count = self.inner.peers.lock().unwrap().len();
+        log::info!(
+            "lytt-sync started: id={} mode={} paired_peers={}",
+            self.inner.endpoint_id,
+            mode_label,
+            peer_count
+        );
+        self.spawn_endpoint_tasks(ep);
+        Ok(self.status())
+    }
+
+    fn spawn_endpoint_tasks(&self, ep: Endpoint) {
         *self.inner.endpoint.write().unwrap() = Some(ep.clone());
 
         // Accept loop for incoming pairing and RPC connections.
@@ -400,18 +543,25 @@ impl LyttSyncNode {
                 };
                 let inner_conn = Arc::clone(&inner_accept);
                 tokio::spawn(async move {
-                    if let Ok(conn) = incoming.await {
-                        handle_incoming_connection(inner_conn, conn).await;
+                    match incoming.await {
+                        Ok(conn) => serve_connection(inner_conn, conn, true).await,
+                        Err(err) => log::warn!("lytt-sync incoming handshake failed: {err:#}"),
                     }
                 });
             }
         });
 
-        // Background peer maintenance: dial paired peers & refresh direct/relay + storage space.
+        // Background peer maintenance: wait briefly for home relay readiness, then dial paired peers.
         let inner_dial = Arc::clone(&self.inner);
         let ep_dial = ep;
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(6));
+            if !*inner_dial.direct_only.lock().unwrap() {
+                let _ = tokio::time::timeout(Duration::from_secs(4), ep_dial.online()).await;
+                let relays: Vec<String> =
+                    ep_dial.addr().relay_urls().map(|u| u.to_string()).collect();
+                log::info!("lytt-sync endpoint online: home_relays={relays:?}");
+            }
+            let mut interval = tokio::time::interval(MAINTAIN_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
@@ -422,8 +572,6 @@ impl LyttSyncNode {
                 }
             }
         });
-
-        Ok(self.status())
     }
 
     /// Restarts the endpoint with a new `direct_only` relay policy.
@@ -431,8 +579,21 @@ impl LyttSyncNode {
         self.start(direct_only).await
     }
 
+    /// Notifies the Iroh 1.7 endpoint that the host network interface changed (Android Wi-Fi/cellular).
+    pub async fn network_change(&self) {
+        let ep = self.inner.endpoint.read().unwrap().clone();
+        if let Some(ep) = ep {
+            ep.network_change().await;
+        }
+    }
+
     /// Cleanly shuts down the Iroh endpoint and clears live connections.
     pub async fn stop(&self) {
+        let _guard = self.inner.lifecycle_lock.lock().await;
+        self.stop_locked().await;
+    }
+
+    async fn stop_locked(&self) {
         self.inner.stop_notify.notify_waiters();
         let ep = self.inner.endpoint.write().unwrap().take();
         {
@@ -479,6 +640,14 @@ impl LyttSyncNode {
 
     /// Pairs with another Lytt device by connecting to its signed `atlify1_` QR ticket.
     pub async fn pair_with_ticket(&self, raw_ticket: &str) -> Result<PairedPeer> {
+        self.pair_with_ticket_and_addr(raw_ticket, None).await
+    }
+
+    async fn pair_with_ticket_and_addr(
+        &self,
+        raw_ticket: &str,
+        explicit_addr: Option<EndpointAddr>,
+    ) -> Result<PairedPeer> {
         let verified = verify_pairing_ticket(raw_ticket)?;
         let peer_id = EndpointId::from_bytes(&verified.payload.endpoint_id)
             .map_err(|e| anyhow!("invalid peer endpoint id: {e}"))?;
@@ -490,25 +659,36 @@ impl LyttSyncNode {
             .clone()
             .ok_or_else(|| anyhow!("Iroh sync is not running"))?;
 
-        let mut addrs = Vec::new();
-        if let Some(ref relay_str) = verified.payload.relay_hint
-            && let Ok(url) = relay_str.parse::<RelayUrl>()
-        {
-            addrs.push(TransportAddr::Relay(url));
-        }
-        let target = EndpointAddr::from_parts(peer_id, addrs);
-        let conn = tokio::time::timeout(Duration::from_secs(15), ep.connect(target, SYNC_ALPN))
-            .await
-            .context("timed out connecting to peer over Iroh")??;
-
-        let resp = send_rpc(
-            &conn,
-            &WireRequest::Pair {
-                ticket_secret: verified.payload.secret.clone(),
-                device_name: self.inner.device_name.clone(),
-            },
+        let target = if let Some(addr) = explicit_addr.clone() {
+            addr
+        } else {
+            let mut addrs = Vec::new();
+            if let Some(ref relay_str) = verified.payload.relay_hint
+                && let Ok(url) = relay_str.parse::<RelayUrl>()
+            {
+                addrs.push(TransportAddr::Relay(url));
+            }
+            EndpointAddr::from_parts(peer_id, addrs)
+        };
+        let conn = tokio::time::timeout(
+            Duration::from_secs(15),
+            ep.connect(target.clone(), SYNC_ALPN),
         )
-        .await?;
+        .await
+        .context("timed out connecting to peer over Iroh")??;
+
+        let resp = tokio::time::timeout(
+            PING_TIMEOUT,
+            send_rpc(
+                &conn,
+                &WireRequest::Pair {
+                    ticket_secret: verified.payload.secret.clone(),
+                    device_name: self.inner.device_name.clone(),
+                },
+            ),
+        )
+        .await
+        .context("timed out waiting for pairing reply")??;
 
         match resp {
             WireResponse::PairResult {
@@ -525,26 +705,48 @@ impl LyttSyncNode {
                         device_name
                     },
                     relay_url: verified.payload.relay_hint,
+                    direct_addrs: Vec::new(),
                     paired_at_ms: now,
                     last_seen_ms: now,
                 };
                 self.inner.upsert_peer(peer.clone());
+                if let Some(addr) = explicit_addr {
+                    self.inner
+                        .peer_addr_hints
+                        .lock()
+                        .unwrap()
+                        .insert(peer.endpoint_id.clone(), addr);
+                }
                 self.inner.record_live(
                     peer.endpoint_id.clone(),
-                    conn,
+                    conn.clone(),
                     peer.name.clone(),
                     None,
                     None,
                 );
+                // Critical: serve incoming RPC streams over this outbound QUIC connection too!
+                let inner_srv = Arc::clone(&self.inner);
+                tokio::spawn(async move {
+                    serve_connection(inner_srv, conn, false).await;
+                });
                 Ok(peer)
             }
             WireResponse::PairResult {
                 accepted: false,
                 error,
                 ..
-            } => bail!(error.unwrap_or_else(|| "pairing was rejected by peer".to_string())),
-            WireResponse::Error(msg) => bail!("{msg}"),
-            other => bail!("unexpected pairing reply: {other:?}"),
+            } => {
+                conn.close(0u32.into(), b"pair rejected");
+                bail!(error.unwrap_or_else(|| "pairing was rejected by peer".to_string()))
+            }
+            WireResponse::Error(msg) => {
+                conn.close(0u32.into(), b"pair error");
+                bail!("{msg}")
+            }
+            other => {
+                conn.close(0u32.into(), b"pair unexpected");
+                bail!("unexpected pairing reply: {other:?}")
+            }
         }
     }
 
@@ -557,6 +759,10 @@ impl LyttSyncNode {
                 return Ok((id.clone(), lp.conn.clone()));
             }
         }
+        self.dial_primary_peer().await
+    }
+
+    async fn dial_primary_peer(&self) -> Result<(String, Connection)> {
         let ep = self
             .inner
             .endpoint
@@ -569,14 +775,18 @@ impl LyttSyncNode {
             .first()
             .cloned()
             .ok_or_else(|| anyhow!("no Kompakt paired yet"))?;
-        let conn = dial_paired_peer(&ep, &peer).await?;
-        let resp = send_rpc(
-            &conn,
-            &WireRequest::Ping {
-                device_name: self.inner.device_name.clone(),
-            },
+        let conn = dial_paired_peer(&self.inner, &ep, &peer).await?;
+        let resp = tokio::time::timeout(
+            PING_TIMEOUT,
+            send_rpc(
+                &conn,
+                &WireRequest::Ping {
+                    device_name: self.inner.device_name.clone(),
+                },
+            ),
         )
-        .await?;
+        .await
+        .context("peer did not answer ping")??;
         let (name, free_bytes, total_bytes) = match resp {
             WireResponse::Pong {
                 device_name,
@@ -596,12 +806,42 @@ impl LyttSyncNode {
         Ok((peer.endpoint_id, conn))
     }
 
+    /// Sends an RPC to the primary paired peer, automatically reconnecting once if the cached
+    /// QUIC connection closed or timed out.
+    async fn send_rpc_with_retry(
+        &self,
+        req: &WireRequest,
+        timeout: Duration,
+    ) -> Result<WireResponse> {
+        let _in_flight = InFlightGuard::enter(&self.inner);
+        let (peer_id, conn) = self.active_connection().await?;
+        let first_id = conn.stable_id();
+        match tokio::time::timeout(timeout, send_rpc(&conn, req)).await {
+            Ok(Ok(resp)) => Ok(resp),
+            first_err => {
+                let reason = match first_err {
+                    Ok(Err(e)) => format!("{e:#}"),
+                    Err(_) => "timed out waiting for peer reply".to_string(),
+                    Ok(Ok(_)) => unreachable!(),
+                };
+                log::warn!("lytt-sync RPC failed on conn {first_id} ({reason}); redialing once");
+                self.inner.remove_live_if_same(&peer_id, first_id);
+                let (_, fresh_conn) = self.dial_primary_peer().await?;
+                tokio::time::timeout(timeout, send_rpc(&fresh_conn, req))
+                    .await
+                    .context("timed out waiting for peer reply after reconnect")?
+            }
+        }
+    }
+
     /// Lists audio & playlist files plus `.kompakt-music-state.json` on the paired peer over Iroh.
     pub async fn rpc_list_files(
         &self,
     ) -> Result<(Vec<RemoteAudioFile>, Option<String>, StorageStats)> {
-        let (_, conn) = self.active_connection().await?;
-        match send_rpc(&conn, &WireRequest::ListFiles).await? {
+        match self
+            .send_rpc_with_retry(&WireRequest::ListFiles, METADATA_RPC_TIMEOUT)
+            .await?
+        {
             WireResponse::Files {
                 files,
                 state_json,
@@ -622,16 +862,11 @@ impl LyttSyncNode {
 
     /// Sends one file (MP3, `.m3u8` playlist, or metadata JSON) to the paired peer over Iroh QUIC.
     pub async fn rpc_put_file(&self, rel_path: &str, bytes: Vec<u8>) -> Result<()> {
-        let (_, conn) = self.active_connection().await?;
-        match send_rpc(
-            &conn,
-            &WireRequest::PutFile {
-                rel_path: rel_path.to_string(),
-                bytes,
-            },
-        )
-        .await?
-        {
+        let req = WireRequest::PutFile {
+            rel_path: rel_path.to_string(),
+            bytes,
+        };
+        match self.send_rpc_with_retry(&req, TRANSFER_RPC_TIMEOUT).await? {
             WireResponse::Ok => Ok(()),
             WireResponse::Error(e) => bail!("{e}"),
             other => bail!("unexpected PutFile reply: {other:?}"),
@@ -640,15 +875,10 @@ impl LyttSyncNode {
 
     /// Deletes one file on the paired peer over Iroh QUIC.
     pub async fn rpc_delete_file(&self, rel_path: &str) -> Result<()> {
-        let (_, conn) = self.active_connection().await?;
-        match send_rpc(
-            &conn,
-            &WireRequest::DeleteFile {
-                rel_path: rel_path.to_string(),
-            },
-        )
-        .await?
-        {
+        let req = WireRequest::DeleteFile {
+            rel_path: rel_path.to_string(),
+        };
+        match self.send_rpc_with_retry(&req, METADATA_RPC_TIMEOUT).await? {
             WireResponse::Ok => Ok(()),
             WireResponse::Error(e) => bail!("{e}"),
             other => bail!("unexpected DeleteFile reply: {other:?}"),
@@ -660,21 +890,99 @@ fn conn_is_direct(conn: &Connection) -> bool {
     conn.paths().iter().any(|p| p.is_selected() && p.is_ip())
 }
 
-async fn dial_paired_peer(ep: &Endpoint, peer: &PairedPeer) -> Result<Connection> {
+async fn dial_paired_peer(
+    inner: &Arc<NodeInner>,
+    ep: &Endpoint,
+    peer: &PairedPeer,
+) -> Result<Connection> {
+    let hint = inner
+        .peer_addr_hints
+        .lock()
+        .unwrap()
+        .get(&peer.endpoint_id)
+        .cloned();
+    if let Some(hint) = hint {
+        let conn = tokio::time::timeout(Duration::from_secs(12), ep.connect(hint, SYNC_ALPN))
+            .await
+            .context("peer dial timed out")??;
+        let inner_srv = Arc::clone(inner);
+        let conn_srv = conn.clone();
+        tokio::spawn(async move {
+            serve_connection(inner_srv, conn_srv, false).await;
+        });
+        return Ok(conn);
+    }
+
     let peer_id: EndpointId = peer
         .endpoint_id
         .parse()
         .map_err(|e| anyhow!("invalid paired endpoint id: {e}"))?;
-    let mut addrs = Vec::new();
-    if let Some(ref r) = peer.relay_url
-        && let Ok(url) = r.parse::<RelayUrl>()
-    {
-        addrs.push(TransportAddr::Relay(url));
+    let direct_only = *inner.direct_only.lock().unwrap();
+    if !direct_only {
+        let _ = tokio::time::timeout(Duration::from_secs(3), ep.online()).await;
     }
-    let addr = EndpointAddr::from_parts(peer_id, addrs);
-    let conn = tokio::time::timeout(Duration::from_secs(10), ep.connect(addr, SYNC_ALPN))
-        .await
-        .context("peer dial timed out")??;
+
+    // Attempt 1: bare EndpointId so Iroh 1.7 runs Pkarr/DNS + mDNS address lookup (passing any
+    // non-empty TransportAddr list causes Iroh 1.7 to skip AddressLookup!).
+    let first_attempt = tokio::time::timeout(
+        Duration::from_secs(12),
+        ep.connect(EndpointAddr::new(peer_id), SYNC_ALPN),
+    )
+    .await;
+    let conn = match first_attempt {
+        Ok(Ok(conn)) => conn,
+        other => {
+            let last_err = match other {
+                Ok(Err(e)) => anyhow!("pkarr dial failed: {e:#}"),
+                Err(_) => anyhow!("pkarr dial timed out"),
+                Ok(Ok(_)) => unreachable!(),
+            };
+            // Attempt 2: try cached direct LAN addresses (works even in direct-only mode when
+            // multicast mDNS is blocked) plus relay hints when relays are enabled.
+            let mut fallback_addrs: Vec<TransportAddr> = Vec::new();
+            for raw_ip in &peer.direct_addrs {
+                if let Ok(sa) = raw_ip.parse::<std::net::SocketAddr>() {
+                    let ta = TransportAddr::Ip(sa);
+                    if !fallback_addrs.contains(&ta) {
+                        fallback_addrs.push(ta);
+                    }
+                }
+            }
+            if !direct_only {
+                if let Some(ref r) = peer.relay_url
+                    && let Ok(url) = r.parse::<RelayUrl>()
+                {
+                    let ta = TransportAddr::Relay(url);
+                    if !fallback_addrs.contains(&ta) {
+                        fallback_addrs.push(ta);
+                    }
+                }
+                for url in ep.addr().relay_urls() {
+                    let ta = TransportAddr::Relay(url.clone());
+                    if !fallback_addrs.contains(&ta) {
+                        fallback_addrs.push(ta);
+                    }
+                }
+            }
+            if fallback_addrs.is_empty() {
+                return Err(last_err);
+            }
+            let fallback_addr = EndpointAddr::from_parts(peer_id, fallback_addrs);
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                ep.connect(fallback_addr, SYNC_ALPN),
+            )
+            .await
+            .with_context(|| format!("fallback dial timed out (after {last_err:#})"))??
+        }
+    };
+
+    // Always serve incoming streams over outbound connections too so either peer can initiate RPCs.
+    let inner_srv = Arc::clone(inner);
+    let conn_srv = conn.clone();
+    tokio::spawn(async move {
+        serve_connection(inner_srv, conn_srv, false).await;
+    });
     Ok(conn)
 }
 
@@ -687,8 +995,12 @@ async fn maintain_peer_connections(inner: &Arc<NodeInner>, ep: &Endpoint) {
             live.get(&peer.endpoint_id).map(|lp| lp.conn.clone())
         };
         if let Some(conn) = existing {
+            // Never disturb or time out an active connection while an RPC/file transfer is in flight.
+            if inner.in_flight_rpcs.load(Ordering::Relaxed) > 0 {
+                continue;
+            }
             match tokio::time::timeout(
-                Duration::from_secs(5),
+                PING_TIMEOUT,
                 send_rpc(
                     &conn,
                     &WireRequest::Ping {
@@ -712,44 +1024,89 @@ async fn maintain_peer_connections(inner: &Arc<NodeInner>, ep: &Endpoint) {
                         total_bytes,
                     );
                 }
-                _ => {
-                    conn.close(0u32.into(), b"ping timeout");
-                    let _ = inner.prune_closed();
+                err => {
+                    log::warn!(
+                        "lytt-sync heartbeat ping to {} failed: {:?}",
+                        peer.name,
+                        err
+                    );
+                    // Require two consecutive missed pings (or an already-closed connection)
+                    // before tearing down a live peer session.
+                    let should_close = conn.close_reason().is_some() || {
+                        let mut live = inner.live.lock().unwrap();
+                        if let Some(lp) = live.get_mut(&peer.endpoint_id) {
+                            lp.missed_pings = lp.missed_pings.saturating_add(1);
+                            lp.missed_pings >= 2
+                        } else {
+                            true
+                        }
+                    };
+                    if should_close && inner.in_flight_rpcs.load(Ordering::Relaxed) == 0 {
+                        conn.close(0u32.into(), b"ping timeout");
+                        let _ = inner.prune_closed();
+                    }
                 }
             }
             continue;
         }
-        if let Ok(conn) = dial_paired_peer(ep, &peer).await
-            && let Ok(Ok(WireResponse::Pong {
-                device_name,
-                free_bytes,
-                total_bytes,
-            })) = tokio::time::timeout(
-                Duration::from_secs(5),
-                send_rpc(
-                    &conn,
-                    &WireRequest::Ping {
-                        device_name: inner.device_name.clone(),
-                    },
-                ),
-            )
-            .await
-        {
-            inner.touch_peer_seen(&peer.endpoint_id, Some(&device_name));
-            inner.record_live(
-                peer.endpoint_id.clone(),
-                conn,
-                device_name,
-                free_bytes,
-                total_bytes,
-            );
+        match dial_paired_peer(inner, ep, &peer).await {
+            Ok(conn) => {
+                match tokio::time::timeout(
+                    PING_TIMEOUT,
+                    send_rpc(
+                        &conn,
+                        &WireRequest::Ping {
+                            device_name: inner.device_name.clone(),
+                        },
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(WireResponse::Pong {
+                        device_name,
+                        free_bytes,
+                        total_bytes,
+                    })) => {
+                        let direct = conn_is_direct(&conn);
+                        log::info!(
+                            "lytt-sync connected to {} ({}) via {}",
+                            device_name,
+                            peer.endpoint_id,
+                            if direct { "direct" } else { "relay" }
+                        );
+                        inner.touch_peer_seen(&peer.endpoint_id, Some(&device_name));
+                        inner.record_live(
+                            peer.endpoint_id.clone(),
+                            conn,
+                            device_name,
+                            free_bytes,
+                            total_bytes,
+                        );
+                    }
+                    other => {
+                        log::warn!(
+                            "lytt-sync initial ping to {} failed: {:?}",
+                            peer.name,
+                            other
+                        );
+                        conn.close(0u32.into(), b"init ping failed");
+                    }
+                }
+            }
+            Err(err) => {
+                log::warn!(
+                    "lytt-sync could not reach {} ({}): {err:#}",
+                    peer.name,
+                    peer.endpoint_id
+                );
+            }
         }
     }
 }
 
-async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) {
+async fn serve_connection(inner: Arc<NodeInner>, conn: Connection, inbound: bool) {
     let remote_id = conn.remote_id().to_string();
-    if inner.is_paired(&remote_id) {
+    if inbound && inner.is_paired(&remote_id) {
         let peer_name = inner
             .peers
             .lock()
@@ -759,27 +1116,75 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) {
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "Lytt device".to_string());
         inner.touch_peer_seen(&remote_id, None);
-        inner.record_live(remote_id.clone(), conn.clone(), peer_name, None, None);
-    }
-
-    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-        let Ok(bytes) = read_frame(&mut recv).await else {
-            break;
-        };
-        let Ok(req) = decode_request(&bytes) else {
-            let _ = write_frame(
-                &mut send,
-                &encode_response(&WireResponse::Error("bad request".into())).unwrap_or_default(),
-            )
-            .await;
-            continue;
-        };
-        let resp = dispatch_request(&inner, &remote_id, &conn, req);
-        if let Ok(out) = encode_response(&resp) {
-            let _ = write_frame(&mut send, &out).await;
+        // Only register as the primary live connection if we don't already have an open one
+        // or if this is a fresh inbound replacement.
+        let already_open = inner
+            .live
+            .lock()
+            .unwrap()
+            .get(&remote_id)
+            .is_some_and(|lp| lp.conn.close_reason().is_none());
+        if !already_open {
+            inner.record_live(remote_id.clone(), conn.clone(), peer_name, None, None);
         }
     }
+
+    while let Ok((send, recv)) = conn.accept_bi().await {
+        let inner_req = Arc::clone(&inner);
+        let remote_req = remote_id.clone();
+        let conn_req = conn.clone();
+        // Handle every bidirectional stream concurrently so a large PutFile never blocks Ping/ListFiles.
+        tokio::spawn(async move {
+            handle_bi_stream(inner_req, remote_req, conn_req, send, recv).await;
+        });
+    }
     let _ = inner.prune_closed();
+}
+
+async fn handle_bi_stream(
+    inner: Arc<NodeInner>,
+    remote_id: String,
+    conn: Connection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+) {
+    let Ok(bytes) = read_frame(&mut recv).await else {
+        return;
+    };
+    let Ok(req) = decode_request(&bytes) else {
+        if let Ok(out) = encode_response(&WireResponse::Error("bad request".into())) {
+            let _ = write_frame(&mut send, &out).await;
+            let _ = send.finish();
+        }
+        return;
+    };
+    let resp = dispatch_request_async(inner, remote_id, conn, req).await;
+    if let Ok(out) = encode_response(&resp) {
+        let _ = write_frame(&mut send, &out).await;
+        let _ = send.finish();
+    }
+}
+
+async fn dispatch_request_async(
+    inner: Arc<NodeInner>,
+    remote_id: String,
+    conn: Connection,
+    req: WireRequest,
+) -> WireResponse {
+    match req {
+        WireRequest::ListFiles
+        | WireRequest::PutFile { .. }
+        | WireRequest::DeleteFile { .. }
+        | WireRequest::GetFile { .. } => {
+            if !inner.is_paired(&remote_id) {
+                return WireResponse::Error("device is not paired".into());
+            }
+            tokio::task::spawn_blocking(move || dispatch_request(&inner, &remote_id, &conn, req))
+                .await
+                .unwrap_or_else(|e| WireResponse::Error(format!("storage task failed: {e}")))
+        }
+        other => dispatch_request(&inner, &remote_id, &conn, other),
+    }
 }
 
 fn dispatch_request(
@@ -829,6 +1234,7 @@ fn dispatch_request(
                 endpoint_id: remote_id.to_string(),
                 name: clean_name.clone(),
                 relay_url: None,
+                direct_addrs: Vec::new(),
                 paired_at_ms: now,
                 last_seen_ms: now,
             });
@@ -947,10 +1353,22 @@ fn handle_put_file(inner: &NodeInner, rel_path: &str, bytes: &[u8]) -> WireRespo
     if let Some(parent) = target.parent()
         && let Err(e) = std::fs::create_dir_all(parent)
     {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            return WireResponse::Error(
+                "Kompakt denied storage access — enable All Files Access in Lytt Settings on your Kompakt"
+                    .into(),
+            );
+        }
         return WireResponse::Error(format!("create parent dir failed: {e}"));
     }
     let tmp = target.with_extension("lytt.tmp");
     if let Err(e) = std::fs::write(&tmp, bytes) {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            return WireResponse::Error(
+                "Kompakt denied storage write — enable All Files Access in Lytt Settings on your Kompakt"
+                    .into(),
+            );
+        }
         return WireResponse::Error(format!("write failed: {e}"));
     }
     if let Err(e) = std::fs::rename(&tmp, &target) {
@@ -1070,5 +1488,142 @@ mod tests {
         assert!(sanitize_storage_path(root, "Podcasts/Show/ep.mp3").is_ok());
         assert!(sanitize_storage_path(root, "../etc/passwd").is_err());
         assert!(sanitize_storage_path(root, "Download/foo.mp3").is_err());
+    }
+
+    struct RecordingCallback {
+        changed: Mutex<Vec<String>>,
+    }
+
+    impl StorageCallback for RecordingCallback {
+        fn on_files_changed(&self, rel_path: &str) {
+            self.changed.lock().unwrap().push(rel_path.to_string());
+        }
+
+        fn storage_stats(&self) -> StorageStats {
+            StorageStats {
+                free_bytes: Some(8 * 1024 * 1024 * 1024),
+                total_bytes: Some(32 * 1024 * 1024 * 1024),
+            }
+        }
+    }
+
+    async fn start_local_node(node: &LyttSyncNode) -> EndpointAddr {
+        let _guard = node.inner.lifecycle_lock.lock().await;
+        node.stop_locked().await;
+        let key = atlify_net::load_or_create_secret_key(&node.inner.key_path()).unwrap();
+        let ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(key)
+            .alpns(vec![SYNC_ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let addr = ep.addr();
+        node.spawn_endpoint_tasks(ep);
+        addr
+    }
+
+    #[tokio::test]
+    async fn phone_pairs_desktop_then_desktop_pushes_large_file_with_concurrent_pings() {
+        let desktop_dir = tempfile::tempdir().unwrap();
+        let phone_dir = tempfile::tempdir().unwrap();
+        let phone_storage = tempfile::tempdir().unwrap();
+        let phone_cb = Arc::new(RecordingCallback {
+            changed: Mutex::new(Vec::new()),
+        });
+
+        let desktop = LyttSyncNode::open(
+            desktop_dir.path(),
+            None,
+            "Desktop",
+            Arc::new(NoopStorageCallback),
+        )
+        .unwrap();
+        let phone = LyttSyncNode::open(
+            phone_dir.path(),
+            Some(phone_storage.path().to_path_buf()),
+            "Kompakt",
+            phone_cb.clone(),
+        )
+        .unwrap();
+
+        let desktop_addr = start_local_node(&desktop).await;
+        let phone_addr = start_local_node(&phone).await;
+
+        // Real-world flow: Desktop shows QR, Kompakt scans it (outbound conn from Kompakt -> Desktop).
+        let session = desktop.begin_pairing(120).unwrap();
+        let paired = phone
+            .pair_with_ticket_and_addr(&session.ticket, Some(desktop_addr.clone()))
+            .await
+            .unwrap();
+        assert_eq!(paired.name, "Desktop");
+
+        // Give Desktop direct address hint for redial tests (Minimal preset has no DNS/relay).
+        desktop
+            .inner
+            .peer_addr_hints
+            .lock()
+            .unwrap()
+            .insert(phone.endpoint_id(), phone_addr.clone());
+
+        // Immediately list files on Kompakt over the SAME connection Kompakt initiated!
+        let (files, _state, stats) = desktop.rpc_list_files().await.unwrap();
+        assert!(files.is_empty());
+        assert_eq!(stats.free_bytes, Some(8 * 1024 * 1024 * 1024));
+
+        // Transfer a 4 MiB payload while firing concurrent Ping RPCs on the exact same connection.
+        let payload: Vec<u8> = (0..(4 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected_hash = hash_audio_bytes(&payload);
+        let rel = "Podcasts/All-In/2026-12-31 Episode.mp3";
+
+        let desktop_ping = desktop.clone();
+        let ping_task = tokio::spawn(async move {
+            for _ in 0..5 {
+                let (_, conn) = desktop_ping.active_connection().await.unwrap();
+                let resp = send_rpc(
+                    &conn,
+                    &WireRequest::Ping {
+                        device_name: "Desktop".into(),
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(matches!(resp, WireResponse::Pong { .. }));
+            }
+        });
+
+        desktop.rpc_put_file(rel, payload).await.unwrap();
+        ping_task.await.unwrap();
+
+        let written = std::fs::read(phone_storage.path().join(rel)).unwrap();
+        assert_eq!(hash_audio_bytes(&written), expected_hash);
+        assert!(phone_cb.changed.lock().unwrap().iter().any(|p| p == rel));
+
+        // List again and verify the file shows up, then delete it.
+        let (files_after, _, _) = desktop.rpc_list_files().await.unwrap();
+        assert_eq!(files_after.len(), 1);
+        assert_eq!(files_after[0].rel_path, rel);
+
+        desktop.rpc_delete_file(rel).await.unwrap();
+        assert!(!phone_storage.path().join(rel).exists());
+
+        // Now force-close the cached connection and verify automatic redial + retry succeeds!
+        {
+            let live = desktop.inner.live.lock().unwrap();
+            for lp in live.values() {
+                lp.conn.close(0u32.into(), b"simulated drop");
+            }
+        }
+        let recovery_rel = "Music/Singles/recovered.mp3";
+        desktop
+            .rpc_put_file(recovery_rel, b"recovered-audio-bytes".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(phone_storage.path().join(recovery_rel)).unwrap(),
+            b"recovered-audio-bytes"
+        );
+
+        desktop.stop().await;
+        phone.stop().await;
     }
 }
