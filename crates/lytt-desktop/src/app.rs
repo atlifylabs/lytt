@@ -32,16 +32,29 @@ actions!(
 );
 
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("secondary-n", AddLink, Some("Lytt")),
-        KeyBinding::new("secondary-r", RefreshAll, Some("Lytt")),
+    #[cfg(target_os = "macos")]
+    let bindings = [
+        KeyBinding::new("cmd-n", AddLink, Some("Lytt")),
+        KeyBinding::new("cmd-r", RefreshAll, Some("Lytt")),
         KeyBinding::new("f5", RefreshAll, Some("Lytt")),
-        KeyBinding::new("secondary-1", ShowLatest, Some("Lytt")),
-        KeyBinding::new("secondary-2", ShowPhone, Some("Lytt")),
-        KeyBinding::new("secondary-,", ShowSettings, Some("Lytt")),
-        KeyBinding::new("secondary-enter", SendToPhone, Some("Lytt")),
+        KeyBinding::new("cmd-1", ShowLatest, Some("Lytt")),
+        KeyBinding::new("cmd-2", ShowPhone, Some("Lytt")),
+        KeyBinding::new("cmd-,", ShowSettings, Some("Lytt")),
+        KeyBinding::new("cmd-enter", SendToPhone, Some("Lytt")),
         KeyBinding::new("space", TogglePlayback, Some("Lytt")),
-    ]);
+    ];
+    #[cfg(not(target_os = "macos"))]
+    let bindings = [
+        KeyBinding::new("ctrl-n", AddLink, Some("Lytt")),
+        KeyBinding::new("ctrl-r", RefreshAll, Some("Lytt")),
+        KeyBinding::new("f5", RefreshAll, Some("Lytt")),
+        KeyBinding::new("ctrl-1", ShowLatest, Some("Lytt")),
+        KeyBinding::new("ctrl-2", ShowPhone, Some("Lytt")),
+        KeyBinding::new("ctrl-,", ShowSettings, Some("Lytt")),
+        KeyBinding::new("ctrl-enter", SendToPhone, Some("Lytt")),
+        KeyBinding::new("space", TogglePlayback, Some("Lytt")),
+    ];
+    cx.bind_keys(bindings);
 }
 
 pub const ROW_HEIGHT: f32 = 68.0;
