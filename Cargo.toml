@@ -4,8 +4,15 @@ members = [
     "crates/lytt-proto",
     "crates/lytt-store",
     "crates/lytt-sync",
+    "crates/lytt-core",
     "crates/lytt-desktop",
 ]
+exclude = ["vendor"]
+
+# GPUI D3D11 renderer patched to compile HLSL at startup with D3DCompile
+# so release & debug Windows builds cross-compile from Linux without fxc.exe.
+[patch.crates-io]
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
 
 [workspace.package]
 version = "0.1.0"
@@ -15,15 +22,18 @@ repository = "https://github.com/atlifylabs/lytt"
 
 [workspace.dependencies]
 anyhow = "1"
-atlify-gpui = { git = "https://github.com/atlifylabs/sdk", tag = "v0.1.0" }
+async-channel = "2"
 atlify-identity = { git = "https://github.com/atlifylabs/sdk", tag = "v0.1.0" }
 atlify-net = { git = "https://github.com/atlifylabs/sdk", tag = "v0.1.0" }
 atlify-sync = { git = "https://github.com/atlifylabs/sdk", tag = "v0.1.0" }
 atlify-updater = { git = "https://github.com/atlifylabs/sdk", tag = "v0.1.0" }
 blake3 = "1.8"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 gpui-kit = { version = "1.2.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 iroh = "1.7"
+log = "0.4"
 postcard = { version = "1", features = ["use-std"] }
+rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 tempfile = "3.19"
@@ -31,6 +41,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
 
 lytt-proto = { path = "crates/lytt-proto" }
+lytt-core = { path = "crates/lytt-core" }
 
 [profile.dev.package]
 gpui-component = { opt-level = 3 }
@@ -41,3 +52,6 @@ taffy = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }
 image = { opt-level = 3 }
 resvg = { opt-level = 3 }
+
+[profile.release]
+strip = "debuginfo"

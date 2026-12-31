@@ -23,6 +23,8 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
@@ -41,6 +43,8 @@ dependencies {
     implementation(libs.atlify.runtime)
     implementation(libs.atlify.scanner)
     implementation(libs.atlify.eink.ui)
+    implementation(libs.androidx.compose.material.icons.extended)
+    implementation(libs.androidx.media)
     implementation(libs.kotlinx.coroutines.android)
     testImplementation(libs.junit)
 }

@@ -4,12 +4,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 
 [features]
 default = ["self-update"]
 self-update = ["atlify-updater/self-update"]
 
 [dependencies]
-atlify-gpui.workspace = true
+anyhow.workspace = true
+async-channel.workspace = true
 atlify-updater.workspace = true
+chrono.workspace = true
 gpui-kit.workspace = true
+log.workspace = true
+lytt-core.workspace = true
+rodio.workspace = true
+rust-embed = { version = "8.7", features = ["debug-embed"] }
+
+[build-dependencies]
+embed-resource = "3"
