@@ -40,7 +40,7 @@ const REFRESH_WORKERS: usize = 4;
 const THUMBNAIL_WORKERS: usize = 4;
 const DEVICE_POLL: Duration = Duration::from_secs(3);
 /// How often to pull updated listened/in-progress playback state while the phone stays connected.
-const PLAYBACK_STATE_POLL: Duration = Duration::from_secs(10);
+const PLAYBACK_STATE_POLL: Duration = Duration::from_secs(3);
 /// How often to retry syncing while the phone is connected but not yet ready
 /// (for instance, still locked after a restart).
 const SYNC_RETRY: Duration = Duration::from_secs(5);
@@ -2464,6 +2464,7 @@ impl Inner {
             if next_serial != prev_serial {
                 *lock(&self.synced_serial) = None;
                 *lock(&self.last_sync_attempt) = None;
+                *lock(&self.last_playback_state_raw) = None;
                 self.logged_storage_unready.store(false, Ordering::SeqCst);
             }
             *current = status.clone();
@@ -3457,6 +3458,10 @@ impl Inner {
             log::warn!("applying playback states: {err:#}");
             return false;
         }
+        log::info!(
+            "synced playback state from phone ({} entries)",
+            states.len()
+        );
         *lock(&self.last_playback_state_raw) = Some(raw);
         *lock(&self.last_playback_poll) = Some(Instant::now());
         true

@@ -148,7 +148,7 @@ class PlaybackService : Service() {
     companion object {
         private const val CHANNEL_ID = "kompakt_music_playback"
         private const val NOTIFICATION_ID = 1001
-        private const val SAVE_INTERVAL_MS = 5000L
+        private const val SAVE_INTERVAL_MS = 3000L
         private val SPEEDS = listOf(1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
     }
 
@@ -175,14 +175,19 @@ class PlaybackService : Service() {
         }
     }
 
+    private fun isNearEnd(posMs: Long, durationMs: Long): Boolean =
+        durationMs > 10_000L && posMs >= durationMs - 5_000L
+
     private val positionSaver = object : Runnable {
         override fun run() {
             val mp = mediaPlayer
             val track = PlaybackController.state.value.currentTrack
             if (mp != null && track != null && mp.isPlaying) {
                 val pos = mp.currentPosition.toLong()
+                val dur = mp.duration.toLong().coerceAtLeast(track.durationMs)
+                val clearListened = if (!isNearEnd(pos, dur)) false else null
                 if (track.supportsResume) {
-                    stateStore.savePosition(track.path, pos)
+                    stateStore.savePosition(track.path, pos, markListened = clearListened)
                 }
                 PlaybackController.updateState { it.copy(positionMs = pos) }
                 handler.postDelayed(this, SAVE_INTERVAL_MS)
@@ -471,14 +476,34 @@ class PlaybackService : Service() {
 
     fun seekTo(posMs: Long) {
         val mp = mediaPlayer ?: return
-        val clamped = posMs.coerceIn(0L, mp.duration.toLong().coerceAtLeast(0L))
+        val dur = mp.duration.toLong().coerceAtLeast(0L)
+        val clamped = posMs.coerceIn(0L, dur)
         mp.seekTo(clamped.toInt())
-        PlaybackController.state.value.currentTrack?.let { track ->
-            if (track.supportsResume) {
-                stateStore.savePosition(track.path, clamped)
-            }
+        val track = PlaybackController.state.value.currentTrack
+        val clearListened = if (!isNearEnd(clamped, dur)) false else null
+        if (track != null && track.supportsResume) {
+            stateStore.savePosition(track.path, clamped, markListened = clearListened)
         }
-        PlaybackController.updateState { it.copy(positionMs = clamped) }
+        PlaybackController.updateState { cur ->
+            val q = cur.queueState
+            val mark: (Track) -> Track = {
+                if (track != null && it.path == track.path) {
+                    it.copy(
+                        positionMs = clamped,
+                        isListened = clearListened ?: it.isListened,
+                    )
+                } else it
+            }
+            cur.copy(
+                positionMs = clamped,
+                queueState = q.copy(
+                    userQueue = q.userQueue.map(mark),
+                    contextTracks = q.contextTracks.map(mark),
+                    originalContextTracks = q.originalContextTracks.map(mark),
+                ),
+                stateVersion = cur.stateVersion + 1,
+            )
+        }
         updateSessionState()
     }
 
@@ -651,10 +676,19 @@ class PlaybackService : Service() {
         val track = PlaybackController.state.value.currentTrack ?: return
         if (!track.supportsResume) return
         val pos = try { mp.currentPosition.toLong() } catch (_: Exception) { return }
-        stateStore.savePosition(track.path, pos)
+        val dur = try { mp.duration.toLong().coerceAtLeast(track.durationMs) } catch (_: Exception) { track.durationMs }
+        val clearListened = if (!isNearEnd(pos, dur)) false else null
+        stateStore.savePosition(track.path, pos, markListened = clearListened)
         PlaybackController.updateState { cur ->
             val q = cur.queueState
-            val mark: (Track) -> Track = { if (it.path == track.path) it.copy(positionMs = pos) else it }
+            val mark: (Track) -> Track = {
+                if (it.path == track.path) {
+                    it.copy(
+                        positionMs = pos,
+                        isListened = clearListened ?: it.isListened,
+                    )
+                } else it
+            }
             cur.copy(
                 positionMs = pos,
                 queueState = q.copy(
