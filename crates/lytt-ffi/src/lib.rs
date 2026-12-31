@@ -1,0 +1,193 @@
+//! BoltFFI 0.32.1 bridge exposing Lytt's Iroh 1.7 peer-to-peer sync engine to Kotlin on Android/Kompakt.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use boltffi::*;
+use lytt_sync::{LyttSyncNode, PairedPeer, StorageCallback, StorageStats, SyncStatus};
+
+boltffi::scaffolding!();
+
+#[data]
+#[derive(Clone, Debug)]
+pub struct LyttFfiError {
+    pub message: String,
+}
+
+fn ffi_err(e: impl std::fmt::Display) -> LyttFfiError {
+    LyttFfiError {
+        message: e.to_string(),
+    }
+}
+
+#[data]
+#[derive(Clone, Debug)]
+pub struct FfiSyncStatus {
+    pub running: bool,
+    pub endpoint_id: String,
+    pub connected_peers: i32,
+    pub direct_peers: i32,
+    pub direct_only: bool,
+    pub pairing_active: bool,
+}
+
+impl From<SyncStatus> for FfiSyncStatus {
+    fn from(s: SyncStatus) -> Self {
+        Self {
+            running: s.running,
+            endpoint_id: s.endpoint_id,
+            connected_peers: s.connected_peers as i32,
+            direct_peers: s.direct_peers as i32,
+            direct_only: s.direct_only,
+            pairing_active: s.pairing_active,
+        }
+    }
+}
+
+#[data]
+#[derive(Clone, Debug)]
+pub struct FfiPairingSession {
+    pub ticket: String,
+    pub expires_at_ms: i64,
+}
+
+#[data]
+#[derive(Clone, Debug)]
+pub struct FfiPairedPeer {
+    pub endpoint_id: String,
+    pub name: String,
+    pub paired_at_ms: i64,
+    pub last_seen_ms: i64,
+}
+
+impl From<PairedPeer> for FfiPairedPeer {
+    fn from(p: PairedPeer) -> Self {
+        Self {
+            endpoint_id: p.endpoint_id,
+            name: p.name,
+            paired_at_ms: p.paired_at_ms as i64,
+            last_seen_ms: p.last_seen_ms as i64,
+        }
+    }
+}
+
+#[data]
+#[derive(Copy, Clone, Debug)]
+pub struct FfiStorageStats {
+    pub free_bytes: i64,
+    pub total_bytes: i64,
+}
+
+#[export]
+pub trait FfiPhoneCallback: Send + Sync {
+    fn on_files_changed(&self, rel_path: String);
+    fn on_connection_changed(&self, connected_peers: i32);
+    fn get_storage_stats(&self) -> FfiStorageStats;
+}
+
+struct KotlinStorageBridge {
+    cb: Arc<dyn FfiPhoneCallback>,
+}
+
+impl StorageCallback for KotlinStorageBridge {
+    fn on_files_changed(&self, rel_path: &str) {
+        self.cb.on_files_changed(rel_path.to_string());
+    }
+
+    fn on_connection_changed(&self, connected_peers: usize) {
+        self.cb.on_connection_changed(connected_peers as i32);
+    }
+
+    fn storage_stats(&self) -> StorageStats {
+        let s = self.cb.get_storage_stats();
+        StorageStats {
+            free_bytes: (s.free_bytes >= 0).then_some(s.free_bytes as u64),
+            total_bytes: (s.total_bytes >= 0).then_some(s.total_bytes as u64),
+        }
+    }
+}
+
+#[export]
+pub struct LyttNode {
+    rt: tokio::runtime::Runtime,
+    node: LyttSyncNode,
+}
+
+#[export]
+impl LyttNode {
+    pub fn open(
+        data_dir: String,
+        storage_root: String,
+        device_name: String,
+        callback: Arc<dyn FfiPhoneCallback>,
+    ) -> Result<Self, LyttFfiError> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(ffi_err)?;
+        let bridge = Arc::new(KotlinStorageBridge { cb: callback });
+        let root = (!storage_root.trim().is_empty()).then(|| PathBuf::from(storage_root));
+        let node = LyttSyncNode::open(data_dir, root, device_name, bridge).map_err(ffi_err)?;
+        Ok(Self { rt, node })
+    }
+
+    pub fn start_sync_with_mode(&self, direct_only: bool) -> Result<FfiSyncStatus, LyttFfiError> {
+        let status = self
+            .rt
+            .block_on(self.node.start(direct_only))
+            .map_err(ffi_err)?;
+        Ok(status.into())
+    }
+
+    pub fn set_direct_only(&self, direct_only: bool) -> Result<FfiSyncStatus, LyttFfiError> {
+        let status = self
+            .rt
+            .block_on(self.node.set_direct_only(direct_only))
+            .map_err(ffi_err)?;
+        Ok(status.into())
+    }
+
+    pub fn stop_sync(&self) {
+        self.rt.block_on(self.node.stop());
+    }
+
+    pub fn get_sync_status(&self) -> FfiSyncStatus {
+        self.node.status().into()
+    }
+
+    pub fn begin_pairing(&self, ttl_secs: i64) -> Result<FfiPairingSession, LyttFfiError> {
+        let session = self
+            .node
+            .begin_pairing(ttl_secs.max(30) as u64)
+            .map_err(ffi_err)?;
+        Ok(FfiPairingSession {
+            ticket: session.ticket,
+            expires_at_ms: session.expires_at_ms as i64,
+        })
+    }
+
+    pub fn cancel_pairing(&self) {
+        self.node.cancel_pairing();
+    }
+
+    pub fn pair_with_desktop(&self, ticket: String) -> Result<String, LyttFfiError> {
+        let peer = self
+            .rt
+            .block_on(self.node.pair_with_ticket(&ticket))
+            .map_err(ffi_err)?;
+        Ok(peer.name)
+    }
+
+    pub fn list_paired_peers(&self) -> Vec<FfiPairedPeer> {
+        self.node
+            .list_paired_peers()
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    pub fn revoke_peer(&self, endpoint_id: String) -> bool {
+        self.node.revoke_peer(&endpoint_id)
+    }
+}

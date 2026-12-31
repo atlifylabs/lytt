@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -17,9 +18,25 @@ pub const STORAGE_ROOT: &str = "/storage/emulated/0";
 /// The port the phone is asked to listen on for adb over Wi-Fi.
 pub const WIFI_PORT: u16 = 5555;
 
+/// Pluggable peer-to-peer transport (Iroh 1.7 QUIC) replacing USB/Wi-Fi ADB.
+pub trait PeerTransport: Send + Sync + 'static {
+    fn connection(&self) -> DeviceStatus;
+    fn space(&self) -> Result<(Option<u64>, Option<u64>)>;
+    fn list_files(&self, dir: &str) -> Result<Vec<RemoteFile>>;
+    fn read_text(&self, remote: &str) -> Option<String>;
+    fn push(&self, local: &Path, remote: &str, cancel: &AtomicBool) -> Result<u64>;
+    fn remove(&self, remote: &str) -> Result<()>;
+}
+
+#[derive(Clone)]
+enum AdbKind {
+    Cli(PathBuf),
+    Peer(Arc<dyn PeerTransport>),
+}
+
 #[derive(Clone)]
 pub struct Adb {
-    program: PathBuf,
+    kind: AdbKind,
 }
 
 /// One file reported by the phone.
@@ -41,11 +58,26 @@ struct Listed {
 
 impl Adb {
     pub fn new(program: PathBuf) -> Self {
-        Adb { program }
+        Adb {
+            kind: AdbKind::Cli(program),
+        }
+    }
+
+    pub fn from_peer(peer: Arc<dyn PeerTransport>) -> Self {
+        Adb {
+            kind: AdbKind::Peer(peer),
+        }
+    }
+
+    fn program_path(&self) -> &Path {
+        match &self.kind {
+            AdbKind::Cli(p) => p,
+            AdbKind::Peer(_) => Path::new(""),
+        }
     }
 
     fn base(&self) -> Command {
-        proc::command(&self.program)
+        proc::command(self.program_path())
     }
 
     fn for_device(&self, serial: &str) -> Command {
@@ -84,6 +116,9 @@ impl Adb {
     /// (one quick command, suitable for frequent polling). Starts the adb
     /// server if needed, which can take a couple of seconds the first time.
     pub fn connection(&self) -> DeviceStatus {
+        if let AdbKind::Peer(peer) = &self.kind {
+            return peer.connection();
+        }
         let Ok(out) = proc::capture(self.base().args(["devices", "-l"])) else {
             return DeviceStatus::NoAdb;
         };
@@ -108,6 +143,9 @@ impl Adb {
 
     /// The phone's address on the Wi-Fi network, if it is on one.
     pub fn wifi_address(&self, serial: &str) -> Option<String> {
+        if matches!(self.kind, AdbKind::Peer(_)) {
+            return None;
+        }
         let out = self
             .shell(serial, "ip -f inet addr show wlan0 2>/dev/null")
             .ok()?;
@@ -116,6 +154,9 @@ impl Adb {
 
     /// True if the phone already accepts adb connections over Wi-Fi.
     pub fn listens_on_wifi(&self, serial: &str) -> bool {
+        if matches!(self.kind, AdbKind::Peer(_)) {
+            return true;
+        }
         self.shell(serial, "getprop service.adb.tcp.port")
             .is_ok_and(|out| out.trim() == WIFI_PORT.to_string())
     }
@@ -154,12 +195,18 @@ impl Adb {
 
     /// Free and total bytes of internal storage.
     pub fn space(&self, serial: &str) -> Result<(Option<u64>, Option<u64>)> {
+        if let AdbKind::Peer(peer) = &self.kind {
+            return peer.space();
+        }
         let out = self.shell(serial, &format!("df -k {}", sh_quote(STORAGE_ROOT)))?;
         Ok(parse_df(&out))
     }
 
     /// Size of a file on the phone, or `None` if it is not there.
     pub fn file_size(&self, serial: &str, remote: &str) -> Option<u64> {
+        if matches!(self.kind, AdbKind::Peer(_)) {
+            return None;
+        }
         let out = self
             .shell(
                 serial,
@@ -171,6 +218,9 @@ impl Adb {
 
     /// Read a small UTF-8 text file from the phone, or `None` if missing.
     pub fn read_text(&self, serial: &str, remote: &str) -> Option<String> {
+        if let AdbKind::Peer(peer) = &self.kind {
+            return peer.read_text(remote);
+        }
         let script = format!("cat {} 2>/dev/null", sh_quote(remote));
         self.shell(serial, &script)
             .ok()
@@ -182,6 +232,9 @@ impl Adb {
     /// locked and `/storage/emulated/0` looks empty; reconciling then would
     /// treat every file on the phone as deleted.
     pub fn storage_ready(&self, serial: &str) -> bool {
+        if let AdbKind::Peer(peer) = &self.kind {
+            return matches!(peer.connection(), DeviceStatus::Connected(_));
+        }
         let android = format!("{STORAGE_ROOT}/Android");
         let script = format!(
             "[ \"$(getprop sys.boot_completed 2>/dev/null)\" = 1 ] || exit 4; \
@@ -200,6 +253,9 @@ impl Adb {
     /// A folder that is not there has no files; storage that is locked or not
     /// mounted yet is an error.
     pub fn list_files(&self, serial: &str, dir: &str) -> Result<Vec<RemoteFile>> {
+        if let AdbKind::Peer(peer) = &self.kind {
+            return peer.list_files(dir);
+        }
         // adb reports success for a reply that was cut short (the phone's
         // side restarting, Wi-Fi dropping), and right after a reboot the
         // phone answers before storage is unlocked. Refuse to return a list
@@ -230,6 +286,11 @@ impl Adb {
         cancel: &AtomicBool,
         mut progress: impl FnMut(u64),
     ) -> Result<()> {
+        if let AdbKind::Peer(peer) = &self.kind {
+            let written = peer.push(local, remote, cancel)?;
+            progress(written);
+            return Ok(());
+        }
         let size = std::fs::metadata(local)
             .with_context(|| format!("{} is missing", local.display()))?
             .len();
@@ -317,6 +378,9 @@ impl Adb {
     /// Tell Android's media library about a new or removed file so the
     /// music player picks up the change.
     pub fn scan(&self, serial: &str, remote: &str) -> Result<()> {
+        if matches!(self.kind, AdbKind::Peer(_)) {
+            return Ok(());
+        }
         let uri = format!("file://{}", percent_encode_path(remote));
         self.shell(
             serial,
@@ -329,12 +393,18 @@ impl Adb {
     }
 
     pub fn remove(&self, serial: &str, remote: &str) -> Result<()> {
+        if let AdbKind::Peer(peer) = &self.kind {
+            return peer.remove(remote);
+        }
         self.shell(serial, &format!("rm -f {}", sh_quote(remote)))?;
         Ok(())
     }
 
     /// Move a file within the phone's storage, making the folder it goes to.
     pub fn move_file(&self, serial: &str, from: &str, to: &str) -> Result<()> {
+        if matches!(self.kind, AdbKind::Peer(_)) {
+            bail!("move_file is not required over Iroh peer transport");
+        }
         if let Some((dir, _)) = to.rsplit_once('/') {
             self.shell(serial, &format!("mkdir -p {}", sh_quote(dir)))?;
         }
@@ -347,6 +417,9 @@ impl Adb {
 
     /// Remove a folder if (and only if) nothing is left in it.
     pub fn remove_dir_if_empty(&self, serial: &str, remote_dir: &str) {
+        if matches!(self.kind, AdbKind::Peer(_)) {
+            return;
+        }
         let _ = self.shell(
             serial,
             &format!("rmdir {} 2>/dev/null", sh_quote(remote_dir)),
@@ -357,7 +430,7 @@ impl Adb {
     /// started from WSL (development only) needs a Windows-style path.
     fn local_argument(&self, local: &Path) -> std::ffi::OsString {
         let windows_adb = self
-            .program
+            .program_path()
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
         if cfg!(not(windows))

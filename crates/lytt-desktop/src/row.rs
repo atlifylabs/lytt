@@ -1,10 +1,9 @@
 //! One episode in a list: its picture, where it is, and what can be done.
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lytt_core::{Episode, EpisodeId, EpisodeState, FeedKind, Phase, PlaylistId};
@@ -128,7 +127,7 @@ impl Lytt {
                 .items_center()
                 .justify_center()
                 .text_color(theme.muted_foreground.opacity(0.7))
-                .child(Icon::new(IconName::AudioLines).size_4())
+                .child(crate::icons::icon(crate::icons::LyttIcon::AudioLines).size_4())
                 .into_any_element(),
         })
     }
@@ -177,7 +176,7 @@ impl Lytt {
                                 .opacity(0.)
                                 .group_hover(open_group.clone(), |style| style.opacity(0.65))
                                 .child(
-                                    Icon::new(IconName::ExternalLink)
+                                    crate::icons::icon(crate::icons::LyttIcon::ExternalLink)
                                         .size_3()
                                         .text_color(theme.muted_foreground),
                                 ),
@@ -214,7 +213,6 @@ impl Lytt {
 
         let (status, phone_action) = self.row_status_and_action(episode, cx);
         let playlist_action = self.row_playlist_controls(episode, cx);
-        let play_action = self.row_play_control(episode, cx);
         let playlist_id = match self.selection {
             Selection::Playlist(pid) => Some(pid),
             _ => None,
@@ -226,7 +224,6 @@ impl Lytt {
             .flex_none()
             .gap_1()
             .items_center()
-            .child(play_action)
             .child(playlist_action)
             .child(
                 div()
@@ -317,51 +314,6 @@ impl Lytt {
             .into_any_element()
     }
 
-    fn row_play_control(&self, episode: &Episode, cx: &Context<Self>) -> AnyElement {
-        let key = episode.id as u64;
-        let ep = episode.clone();
-        let is_playing = self.player.is_playing_episode(episode.id);
-        let is_current = self.player.is_current(episode.id);
-        let is_loading = self.pending_play == Some(episode.id) && episode.state.is_busy();
-
-        let content: AnyElement = if is_loading {
-            Spinner::new().xsmall().into_any_element()
-        } else {
-            let icon = if is_playing {
-                Icon::new(IconName::CirclePause)
-            } else {
-                Icon::new(IconName::CirclePlay)
-            };
-            let tip = if is_playing {
-                "Pause on desktop"
-            } else if is_current {
-                "Resume on desktop"
-            } else if episode.local_path.as_ref().is_some_and(|p| p.is_file()) {
-                "Play on desktop"
-            } else {
-                "Download & play on desktop"
-            };
-            let btn = Button::new(("play", key))
-                .small()
-                .icon(icon)
-                .tooltip(tip)
-                .map(|b| if is_current { b.primary() } else { b.ghost() })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.play_or_toggle_episode(&ep, window, cx);
-                }));
-            btn.into_any_element()
-        };
-
-        div()
-            .w(px(28.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(content)
-            .into_any_element()
-    }
-
     fn row_playlist_controls(&self, episode: &Episode, cx: &Context<Self>) -> AnyElement {
         let key = episode.id as u64;
         let ep_id = episode.id;
@@ -369,7 +321,7 @@ impl Lytt {
             Button::new(("pl-rm", key))
                 .ghost()
                 .small()
-                .icon(Icon::new(IconName::X))
+                .icon(crate::icons::icon(crate::icons::LyttIcon::X))
                 .tooltip("Remove from playlist (keeps audio on phone)")
                 .on_click(cx.listener(move |this, _, _, _| {
                     this.engine.remove_from_playlist(pid, ep_id);
@@ -380,7 +332,7 @@ impl Lytt {
             Button::new(("pl-add", key))
                 .ghost()
                 .small()
-                .icon(Icon::new(IconName::Plus))
+                .icon(crate::icons::icon(crate::icons::LyttIcon::Plus))
                 .tooltip("Add to playlist")
                 .on_click(move |_, window, cx| {
                     crate::dialogs::pick_playlists(
@@ -420,7 +372,7 @@ impl Lytt {
         let cancel = Button::new(("cancel", key))
             .ghost()
             .small()
-            .icon(Icon::new(IconName::X))
+            .icon(crate::icons::icon(crate::icons::LyttIcon::X))
             .tooltip("Cancel")
             .on_click(cx.listener(move |this, _, _, _| this.engine.cancel(id)))
             .into_any_element();
@@ -488,7 +440,7 @@ impl Lytt {
                         .items_center()
                         .text_xs()
                         .text_color(theme.danger)
-                        .child(Icon::new(IconName::CircleAlert).size_3p5())
+                        .child(crate::icons::icon(crate::icons::LyttIcon::CircleAlert).size_3p5())
                         .child("Failed")
                         .tooltip(move |window, cx| {
                             gpui_kit::component::tooltip::Tooltip::new(reason.clone())
@@ -508,7 +460,7 @@ impl Lytt {
             let action = Button::new(("dismiss-failed", key))
                 .ghost()
                 .small()
-                .icon(Icon::new(IconName::Trash))
+                .icon(crate::icons::icon(crate::icons::LyttIcon::Trash))
                 .tooltip("Delete failed download")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.engine.delete_local(id);
@@ -528,7 +480,7 @@ impl Lytt {
                             .items_center()
                             .text_xs()
                             .text_color(muted)
-                            .child(Icon::new(IconName::Clock).size_3p5())
+                            .child(crate::icons::icon(crate::icons::LyttIcon::Clock).size_3p5())
                             .child("Will be removed"),
                     )
                     .child(
@@ -588,14 +540,14 @@ impl Lytt {
                         .items_center()
                         .text_xs()
                         .text_color(theme.link)
-                        .child(Icon::new(IconName::Check).size_3p5())
+                        .child(crate::icons::icon(crate::icons::LyttIcon::Check).size_3p5())
                         .child(format!("On {phone}")),
                 )
                 .into_any_element();
             let action = Button::new(("remove", key))
                 .ghost()
                 .small()
-                .icon(Icon::new(IconName::Trash))
+                .icon(crate::icons::icon(crate::icons::LyttIcon::Trash))
                 .tooltip(format!("Remove from the {phone}"))
                 .on_click(cx.listener(move |_, _, window, cx| {
                     let engine = engine.clone();
@@ -618,7 +570,7 @@ impl Lytt {
             let give_up = Button::new(("give-up", key))
                 .ghost()
                 .small()
-                .icon(Icon::new(IconName::X))
+                .icon(crate::icons::icon(crate::icons::LyttIcon::X))
                 .tooltip("Don't send this one")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.engine.delete_local(id);
@@ -640,7 +592,7 @@ impl Lytt {
                 let send =
                     Button::new(("send", key))
                         .small()
-                        .icon(Icon::new(IconName::Send))
+                        .icon(crate::icons::icon(crate::icons::LyttIcon::Send))
                         .label("Send")
                         .on_click(cx.listener(move |this, _, _, _| {
                             this.engine.send_to_device(Some(vec![id]))
@@ -653,7 +605,7 @@ impl Lytt {
                 .items_center()
                 .text_xs()
                 .text_color(muted)
-                .child(Icon::new(IconName::Clock).size_3p5())
+                .child(crate::icons::icon(crate::icons::LyttIcon::Clock).size_3p5())
                 .child(if connected {
                     "Next to send".to_string()
                 } else {
@@ -667,7 +619,7 @@ impl Lytt {
         let take = Button::new(("take", key))
             .ghost()
             .small()
-            .icon(Icon::new(IconName::ArrowDownToLine))
+            .icon(crate::icons::icon(crate::icons::LyttIcon::ArrowDownToLine))
             .tooltip(format!("Put on the {phone}"))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.engine.download(id);

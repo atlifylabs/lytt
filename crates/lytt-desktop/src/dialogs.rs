@@ -4,7 +4,6 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -168,9 +167,9 @@ pub fn pick_playlists(
                     .hover(move |s| s.bg(hover))
                     .child(
                         Icon::new(if checked {
-                            IconName::Check
+                            crate::icons::LyttIcon::Check
                         } else {
-                            IconName::Plus
+                            crate::icons::LyttIcon::Plus
                         })
                         .size_4()
                         .text_color(if checked { primary } else { muted }),

@@ -6,6 +6,7 @@ import android.os.VibrationEffect
 import android.os.VibratorManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,6 +31,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -39,7 +42,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -50,9 +56,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import com.atlify.eink.ui.LocalEinkPalette
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
 import com.mudita.mmd.components.buttons.ButtonMMD
 import com.mudita.mmd.components.buttons.OutlinedButtonMMD
 import com.mudita.mmd.components.nav_bar.NavigationBarDefaultsMMD
+import com.mudita.mmd.components.switcher.SwitchMMD
 import com.mudita.mmd.components.text.TextMMD
 import com.mudita.mmd.components.top_app_bar.TopAppBarMMD
 
@@ -366,5 +376,107 @@ fun EmptyNote(
                 TextMMD(action, style = MaterialTheme.typography.titleMedium, maxLines = 1)
             }
         }
+    }
+}
+
+/** High-contrast monochrome QR code with a permanent white quiet zone for reliable camera scanning. */
+@Composable
+fun QrCodeView(content: String, size: Dp = 210.dp) {
+    val bmp = remember(content) {
+        val hints = mapOf(EncodeHintType.MARGIN to 2)
+        val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, 420, 420, hints)
+        val w = matrix.width
+        val h = matrix.height
+        val pixels = IntArray(w * h)
+        for (y in 0 until h) {
+            val offset = y * w
+            for (x in 0 until w) {
+                pixels[offset + x] = if (matrix.get(x, y)) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+            }
+        }
+        android.graphics.Bitmap.createBitmap(pixels, w, h, android.graphics.Bitmap.Config.ARGB_8888)
+            .asImageBitmap()
+    }
+    Box(
+        modifier = Modifier
+            .background(Color.White, RoundedCornerShape(8.dp))
+            .border(BorderStroke(1.5.dp, LocalEinkPalette.current.ink), RoundedCornerShape(8.dp))
+            .padding(10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Image(
+            bitmap = bmp,
+            contentDescription = "Pairing QR code",
+            modifier = Modifier.size(size),
+            filterQuality = FilterQuality.None,
+        )
+    }
+}
+
+@Composable
+fun SettingsNavRow(
+    title: String,
+    detail: String? = null,
+    onClick: () -> Unit,
+) {
+    val palette = LocalEinkPalette.current
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 64.dp)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onClick,
+                )
+                .padding(horizontal = Gutter, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                TextMMD(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+                if (!detail.isNullOrBlank()) {
+                    TextMMD(detail, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = null,
+                tint = palette.ink,
+                modifier = Modifier.size(22.dp),
+            )
+        }
+        DottedDivider()
+    }
+}
+
+@Composable
+fun SettingsSwitchRow(
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 64.dp)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = { onCheckedChange(!checked) },
+                )
+                .padding(horizontal = Gutter, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextMMD(
+                title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
+            )
+            SwitchMMD(checked = checked, onCheckedChange = onCheckedChange)
+        }
+        DottedDivider()
     }
 }

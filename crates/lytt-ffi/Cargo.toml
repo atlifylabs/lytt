@@ -1,0 +1,19 @@
+[package]
+name = "lytt-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "lytt_ffi"
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+anyhow.workspace = true
+boltffi.workspace = true
+log.workspace = true
+lytt-proto.workspace = true
+lytt-sync.workspace = true
+tokio.workspace = true

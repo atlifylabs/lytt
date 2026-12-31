@@ -2,7 +2,9 @@
 //! commands the interface can issue.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use async_channel::Receiver;
 use gpui_kit::component::notification::{Notification, NotificationType};
@@ -12,10 +14,11 @@ use lytt_core::{
     DeviceStatus, Engine, Episode, EpisodeId, EpisodeState, Event, Feed, FeedId, NoticeKind, Phase,
     Playlist, PlaylistId, Settings, ToolsActivity, ToolsStatus, TransferState,
 };
+use lytt_sync::{LyttSyncNode, PairedPeer, SyncStatus};
 
 use crate::add::{AddDialog, DownloadQueued};
 use crate::dialogs::confirm;
-use crate::player::DesktopPlayer;
+use crate::iroh_peer;
 use crate::theme;
 
 actions!(
@@ -26,8 +29,7 @@ actions!(
         ShowLatest,
         ShowPhone,
         ShowSettings,
-        SendToPhone,
-        TogglePlayback
+        SendToPhone
     ]
 );
 
@@ -41,7 +43,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-2", ShowPhone, Some("Lytt")),
         KeyBinding::new("cmd-,", ShowSettings, Some("Lytt")),
         KeyBinding::new("cmd-enter", SendToPhone, Some("Lytt")),
-        KeyBinding::new("space", TogglePlayback, Some("Lytt")),
     ];
     #[cfg(not(target_os = "macos"))]
     let bindings = [
@@ -52,7 +53,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-2", ShowPhone, Some("Lytt")),
         KeyBinding::new("ctrl-,", ShowSettings, Some("Lytt")),
         KeyBinding::new("ctrl-enter", SendToPhone, Some("Lytt")),
-        KeyBinding::new("space", TogglePlayback, Some("Lytt")),
     ];
     cx.bind_keys(bindings);
 }
@@ -141,19 +141,29 @@ pub struct Lytt {
     pub(crate) settings: Settings,
     /// Downloaded episodes that are not on the phone yet.
     pub(crate) waiting_for_phone: usize,
-    pub(crate) player: DesktopPlayer,
-    pub(crate) pending_play: Option<EpisodeId>,
+    pub(crate) sync_node: LyttSyncNode,
+    pub(crate) sync_rt: Arc<tokio::runtime::Runtime>,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) sync_status: SyncStatus,
+    pub(crate) paired_peers: Vec<PairedPeer>,
+    pub(crate) pairing_qr_path: Option<PathBuf>,
+    pub(crate) pairing_ticket: Option<String>,
+    pub(crate) pairing_expires_at_ms: u64,
+    pub(crate) copied_key: Option<&'static str>,
     add: Entity<AddDialog>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
     _events: Task<()>,
-    _player_tick: Task<()>,
+    _sync_tick: Task<()>,
 }
 
 impl Lytt {
     pub fn new(
         engine: Engine,
         events: Receiver<Event>,
+        sync_node: LyttSyncNode,
+        sync_rt: Arc<tokio::runtime::Runtime>,
+        data_dir: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -179,29 +189,46 @@ impl Lytt {
             }
         });
 
-        // Refresh the bottom player bar smoothly while audio is active.
-        let player_tick = cx.spawn_in(window, async move |this, cx| {
+        // Poll Iroh P2P connection status & QR expiry smoothly once per second.
+        let sync_tick = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(400))
+                    .timer(std::time::Duration::from_secs(1))
                     .await;
                 let keep_going = this.update_in(cx, |this, window, cx| {
-                    if this.player.current.is_none() {
+                    let prev_peers = this.paired_peers.len();
+                    let next_status = this.sync_node.status();
+                    let next_peers = this.sync_node.list_paired_peers();
+                    let changed =
+                        next_status != this.sync_status || next_peers != this.paired_peers;
+                    this.sync_status = next_status;
+                    this.paired_peers = next_peers;
+
+                    if this.pairing_ticket.is_some() {
+                        let expired = atlify_identity::now_epoch_ms() >= this.pairing_expires_at_ms;
+                        let paired_now = this.paired_peers.len() > prev_peers
+                            || !this.sync_status.pairing_active;
+                        if paired_now || expired {
+                            this.pairing_ticket = None;
+                            this.pairing_qr_path = None;
+                            this.pairing_expires_at_ms = 0;
+                            if this.paired_peers.len() > prev_peers {
+                                window.push_notification(
+                                    Notification::new()
+                                        .message("Kompakt paired over Iroh P2P")
+                                        .with_type(NotificationType::Success),
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        cx.notify();
                         return;
                     }
-                    let snap = this.player.snapshot();
-                    if let Some(err) = snap.error {
-                        this.player.stop();
-                        window.push_notification(
-                            Notification::new()
-                                .message(err)
-                                .with_type(NotificationType::Error),
-                            cx,
-                        );
-                    } else if snap.finished {
-                        this.play_next_in_list(cx);
+                    if changed {
+                        cx.notify();
                     }
-                    cx.notify();
                 });
                 if keep_going.is_err() {
                     break;
@@ -211,6 +238,9 @@ impl Lytt {
 
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+
+        let sync_status = sync_node.status();
+        let paired_peers = sync_node.list_paired_peers();
 
         let mut this = Lytt {
             settings: engine.settings(),
@@ -230,13 +260,20 @@ impl Lytt {
             list_scroll: VirtualListScrollHandle::new(),
             progress: HashMap::new(),
             refreshing: 0,
-            player: DesktopPlayer::new(),
-            pending_play: None,
+            sync_node,
+            sync_rt,
+            data_dir,
+            sync_status,
+            paired_peers,
+            pairing_qr_path: None,
+            pairing_ticket: None,
+            pairing_expires_at_ms: 0,
+            copied_key: None,
             add,
             focus,
             _subscriptions: subscriptions,
             _events: events_task,
-            _player_tick: player_tick,
+            _sync_tick: sync_tick,
         };
         this.reload_episodes();
         this
@@ -278,16 +315,6 @@ impl Lytt {
                 let fresh = self.engine.episode(id);
                 if fresh.as_ref().is_none_or(|e| !e.state.is_busy()) {
                     self.progress.remove(&id);
-                }
-                if self.pending_play == Some(id)
-                    && let Some(ref ep) = fresh
-                {
-                    if let Some(path) = ep.local_path.clone().filter(|p| p.is_file()) {
-                        self.pending_play = None;
-                        self.player.play(ep, path);
-                    } else if ep.state == EpisodeState::Failed {
-                        self.pending_play = None;
-                    }
                 }
                 match (self.episodes.iter().position(|e| e.id == id), fresh) {
                     (Some(index), Some(episode)) => self.episodes[index] = episode,
@@ -540,261 +567,162 @@ impl Lytt {
         cx.open_with_system(&folder);
     }
 
-    pub(crate) fn play_or_toggle_episode(
-        &mut self,
-        episode: &Episode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.player.is_current(episode.id) {
-            self.player.toggle_pause();
-            cx.notify();
-            return;
+    pub(crate) fn start_pairing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection = Selection::Settings;
+        match self.sync_node.begin_pairing(180) {
+            Ok(session) => match iroh_peer::render_qr_png(&session.ticket, &self.data_dir) {
+                Ok(path) => {
+                    self.pairing_ticket = Some(session.ticket);
+                    self.pairing_qr_path = Some(path);
+                    self.pairing_expires_at_ms = session.expires_at_ms;
+                    self.sync_status = self.sync_node.status();
+                }
+                Err(err) => {
+                    window.push_notification(
+                        Notification::new()
+                            .message(format!("Could not render pairing QR: {err}"))
+                            .with_type(NotificationType::Error),
+                        cx,
+                    );
+                }
+            },
+            Err(err) => {
+                window.push_notification(
+                    Notification::new()
+                        .message(format!("Could not start pairing: {err}"))
+                        .with_type(NotificationType::Error),
+                    cx,
+                );
+            }
         }
-        if let Some(path) = episode.local_path.clone().filter(|p| p.is_file()) {
-            self.pending_play = None;
-            self.player.play(episode, path);
-            cx.notify();
-            return;
-        }
-        self.pending_play = Some(episode.id);
-        self.engine.download(episode.id);
-        window.push_notification(
-            Notification::new()
-                .message("Downloading to play on desktop…")
-                .with_type(NotificationType::Info),
-            cx,
-        );
         cx.notify();
     }
 
-    pub(crate) fn play_next_in_list(&mut self, cx: &mut Context<Self>) {
-        let Some(cur_id) = self.player.current.as_ref().map(|c| c.episode_id) else {
-            return;
-        };
-        let Some(idx) = self.episodes.iter().position(|e| e.id == cur_id) else {
-            return;
-        };
-        if let Some(next) = self.episodes[idx + 1..]
-            .iter()
-            .find(|e| e.local_path.as_ref().is_some_and(|p| p.is_file()))
-            .cloned()
-            && let Some(path) = next.local_path.clone()
-        {
-            self.player.play(&next, path);
+    pub(crate) fn cancel_pairing(&mut self, cx: &mut Context<Self>) {
+        self.sync_node.cancel_pairing();
+        self.pairing_ticket = None;
+        self.pairing_qr_path = None;
+        self.pairing_expires_at_ms = 0;
+        self.sync_status = self.sync_node.status();
+        cx.notify();
+    }
+
+    pub(crate) fn pair_with_pasted_ticket(
+        &mut self,
+        ticket: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let node = self.sync_node.clone();
+        let rt = Arc::clone(&self.sync_rt);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { rt.block_on(node.pair_with_ticket(&ticket)) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(peer) => {
+                        this.paired_peers = this.sync_node.list_paired_peers();
+                        this.sync_status = this.sync_node.status();
+                        window.push_notification(
+                            Notification::new()
+                                .message(format!("Paired with {}", peer.name))
+                                .with_type(NotificationType::Success),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        window.push_notification(
+                            Notification::new()
+                                .message(format!("Pairing failed: {err}"))
+                                .with_type(NotificationType::Error),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn revoke_peer(
+        &mut self,
+        endpoint_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sync_node.revoke_peer(&endpoint_id) {
+            self.paired_peers = self.sync_node.list_paired_peers();
+            self.sync_status = self.sync_node.status();
+            window.push_notification(
+                Notification::new()
+                    .message("Device unlinked")
+                    .with_type(NotificationType::Info),
+                cx,
+            );
             cx.notify();
         }
     }
 
-    fn render_player_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use gpui_kit::assets::IconName;
-        use gpui_kit::component::button::{Button, ButtonVariants as _};
-        use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
-
-        let cur = self.player.current.clone()?;
-        let snap = self.player.snapshot();
-        let theme = cx.theme();
-        let pos_secs = snap.position_secs.max(0.0) as u32;
-        let dur_secs = cur.duration_secs.unwrap_or(0);
-        let ratio = if dur_secs > 0 {
-            (snap.position_secs / dur_secs as f64).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        };
-        let speed_label = if (self.player.speed - 1.0).abs() < 0.01 {
-            "1x".to_string()
-        } else {
-            format!("{:.2}x", self.player.speed)
-                .trim_end_matches('0')
-                .trim_end_matches('.')
-                .to_string()
-                + "x"
-        };
-        let speed_label = speed_label.replace("xx", "x");
-
-        let cover_box = div()
-            .w(px(40.))
-            .h(px(40.))
-            .flex_none()
-            .rounded(px(6.))
-            .overflow_hidden()
-            .bg(theme.secondary)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(match cur.image_path.filter(|p| p.is_file()) {
-                Some(path) => img(path)
-                    .w(px(40.))
-                    .h(px(40.))
-                    .object_fit(ObjectFit::Cover)
-                    .into_any_element(),
-                None => Icon::new(IconName::Headphones)
-                    .size_4()
-                    .text_color(theme.muted_foreground)
-                    .into_any_element(),
+    pub(crate) fn toggle_direct_only(
+        &mut self,
+        direct_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = std::fs::write(
+            self.data_dir.join("iroh").join("direct_only"),
+            if direct_only { "1" } else { "0" },
+        );
+        let node = self.sync_node.clone();
+        let rt = Arc::clone(&self.sync_rt);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { rt.block_on(node.set_direct_only(direct_only)) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(st) => this.sync_status = st,
+                    Err(err) => {
+                        window.push_notification(
+                            Notification::new()
+                                .message(format!("Could not update relay mode: {err}"))
+                                .with_type(NotificationType::Error),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
             });
+        })
+        .detach();
+    }
 
-        let bar = h_flex()
-            .h(px(68.))
-            .w_full()
-            .flex_none()
-            .px_6()
-            .gap_5()
-            .items_center()
-            .bg(theme.popover)
-            .border_t_1()
-            .border_color(theme.border)
-            .child(
-                h_flex()
-                    .w(px(280.))
-                    .min_w_0()
-                    .gap_3()
-                    .items_center()
-                    .child(cover_box)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.foreground)
-                                    .child(cur.title),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(cur.subtitle),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1p5()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Button::new("player-back10")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("-10s")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.player.seek_by(-10);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("player-toggle")
-                                    .primary()
-                                    .small()
-                                    .rounded_full()
-                                    .label(if snap.is_playing { "Pause" } else { "Play" })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.player.toggle_pause();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("player-fwd10")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("+10s")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.player.seek_by(10);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("player-next")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Next")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.play_next_in_list(cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .max_w(px(460.))
-                            .gap_2p5()
-                            .items_center()
-                            .child(
-                                div()
-                                    .font_family(theme::MONO_FONT_FAMILY)
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(crate::format::clock(pos_secs)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .h(px(4.))
-                                    .rounded_full()
-                                    .bg(theme.secondary)
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(relative(ratio))
-                                            .rounded_full()
-                                            .bg(theme.foreground),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .font_family(theme::MONO_FONT_FAMILY)
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(if dur_secs > 0 {
-                                        crate::format::clock(dur_secs)
-                                    } else {
-                                        "--:--".to_string()
-                                    }),
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .flex_none()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        Button::new("player-speed")
-                            .ghost()
-                            .xsmall()
-                            .label(speed_label)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.player.cycle_speed();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("player-stop")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::X))
-                            .tooltip("Stop playback")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.player.stop();
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .into_any_element();
-
-        Some(bar)
+    pub(crate) fn copy_with_feedback(
+        &mut self,
+        key: &'static str,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied_key = Some(key);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1600))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.copied_key == Some(key) {
+                    this.copied_key = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn confirm_unsubscribe(
@@ -849,10 +777,6 @@ impl Render for Lytt {
                 cx.listener(|this, _: &ShowSettings, _, cx| this.select(Selection::Settings, cx)),
             )
             .on_action(cx.listener(|this, _: &SendToPhone, _, _| this.engine.send_to_device(None)))
-            .on_action(cx.listener(|this, _: &TogglePlayback, _, cx| {
-                this.player.toggle_pause();
-                cx.notify();
-            }))
             .size_full()
             .flex()
             .flex_col()
@@ -867,6 +791,5 @@ impl Render for Lytt {
                     .child(self.render_sidebar(cx))
                     .child(self.render_content(window, cx)),
             )
-            .children(self.render_player_bar(cx))
     }
 }

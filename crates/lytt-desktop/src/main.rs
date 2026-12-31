@@ -6,19 +6,24 @@ mod app;
 mod content;
 mod dialogs;
 mod format;
+mod icons;
+mod iroh_peer;
 mod logging;
-mod player;
 mod row;
 mod settings;
 mod sidebar;
 mod theme;
 
+use std::sync::Arc;
+
 use atlify_updater::AppUpdateConfig;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use lytt_core::{Engine, Paths};
+use lytt_sync::{LyttSyncNode, NoopStorageCallback};
 
 use crate::app::Lytt;
+use crate::iroh_peer::IrohPeerBridge;
 
 pub const APP_ID: &str = "com.atlify.lytt";
 pub const MINISIGN_PUBLIC_KEY: &str = "";
@@ -33,6 +38,15 @@ pub fn update_config() -> AppUpdateConfig {
     )
 }
 
+fn desktop_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Lytt Desktop".to_string())
+}
+
 fn main() {
     let paths = match Paths::discover() {
         Ok(paths) => paths,
@@ -44,7 +58,39 @@ fn main() {
     logging::init(&paths.data_dir.join("lytt.log"));
     log::info!("Lytt {} starting", env!("CARGO_PKG_VERSION"));
 
-    let (engine, events) = match Engine::start(paths, true) {
+    let sync_rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime"),
+    );
+
+    let sync_dir = paths.data_dir.join("iroh");
+    let sync_node = match LyttSyncNode::open(
+        &sync_dir,
+        None,
+        desktop_device_name(),
+        Arc::new(NoopStorageCallback),
+    ) {
+        Ok(node) => node,
+        Err(err) => {
+            log::error!("could not open Iroh sync node: {err:#}");
+            std::process::exit(1);
+        }
+    };
+
+    let direct_only = std::fs::read_to_string(sync_dir.join("direct_only"))
+        .ok()
+        .is_some_and(|s| s.trim() == "1");
+    if let Err(err) = sync_rt.block_on(sync_node.start(direct_only)) {
+        log::warn!("initial Iroh bind failed: {err:#}");
+    }
+
+    let peer_bridge = Arc::new(IrohPeerBridge::new(Arc::clone(&sync_rt), sync_node.clone()));
+    let data_dir = paths.data_dir.clone();
+
+    let (engine, events) = match Engine::start_with_peer(paths, true, Some(peer_bridge)) {
         Ok(started) => started,
         Err(err) => {
             log::error!("could not start: {err:#}");
@@ -54,17 +100,22 @@ fn main() {
 
     application().with_assets(assets::AllAssets).run(move |cx| {
         init(cx);
-        // Stop downloads and helper programs when the app closes.
         let on_quit = engine.clone();
+        let quit_node = sync_node.clone();
+        let quit_rt = Arc::clone(&sync_rt);
         cx.on_app_quit(move |_| {
             let engine = on_quit.clone();
-            async move { engine.shutdown() }
+            let node = quit_node.clone();
+            let rt = Arc::clone(&quit_rt);
+            async move {
+                rt.block_on(node.stop());
+                engine.shutdown();
+            }
         })
         .detach();
         theme::install(cx, engine.settings().theme);
         app::bind_keys(cx);
 
-        // Closing the window ends the app.
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -86,7 +137,7 @@ fn main() {
         let start_arg = std::env::var("LYTT_START").ok();
         let open_task = open_window(options, cx, |window, cx| {
             window.set_window_title("Lytt");
-            cx.new(|cx| Lytt::new(engine, events, window, cx))
+            cx.new(|cx| Lytt::new(engine, events, sync_node, sync_rt, data_dir, window, cx))
         });
         cx.spawn(async move |cx| {
             let opened = open_task.await;

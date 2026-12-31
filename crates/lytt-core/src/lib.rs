@@ -20,6 +20,7 @@ pub mod tags;
 pub mod tools;
 pub mod ytdlp;
 
+pub use device::PeerTransport;
 pub use engine::Engine;
 pub use model::*;
 pub use paths::Paths;

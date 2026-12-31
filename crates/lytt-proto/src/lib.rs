@@ -1,6 +1,7 @@
 //! Wire protocol types for `/atlify/lytt/sync/1` (Postcard-encoded).
-//! Supports full cross-device audio listening: synced catalog, playlists,
-//! playback queues, per-track progress, and live device handoff sessions.
+//! Supports QR pairing, mutual Iroh Ed25519 authentication, peer device storage
+//! sync (listing, streaming audio files, playlists, playback progress), and
+//! cross-device listening state.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -100,11 +101,83 @@ pub enum SyncMessage {
     },
 }
 
+/// Metadata for one audio or playlist file stored on the paired Kompakt/Android device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteAudioFile {
+    /// Relative path under internal storage (e.g. `Music/Show/track.mp3`).
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub modified_at: Option<i64>,
+}
+
+/// Bidirectional stream RPC request over `/atlify/lytt/sync/1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireRequest {
+    /// Pair this device using the one-time secret embedded in a signed `atlify1_` ticket.
+    Pair {
+        ticket_secret: Vec<u8>,
+        device_name: String,
+    },
+    /// Liveness check and storage space query.
+    Ping { device_name: String },
+    /// List all audio/playlist files under Music, Podcasts, and Audiobooks plus playback state JSON.
+    ListFiles,
+    /// Write a file (audio MP3, `.m3u8` playlist, or metadata JSON) under internal storage.
+    PutFile { rel_path: String, bytes: Vec<u8> },
+    /// Remove a file under internal storage.
+    DeleteFile { rel_path: String },
+    /// Read a file from internal storage (for streaming/fetching tracks back to desktop).
+    GetFile { rel_path: String },
+}
+
+/// Bidirectional stream RPC response over `/atlify/lytt/sync/1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireResponse {
+    PairResult {
+        accepted: bool,
+        device_name: String,
+        error: Option<String>,
+    },
+    Pong {
+        device_name: String,
+        free_bytes: Option<u64>,
+        total_bytes: Option<u64>,
+    },
+    Files {
+        files: Vec<RemoteAudioFile>,
+        state_json: Option<String>,
+        free_bytes: Option<u64>,
+        total_bytes: Option<u64>,
+    },
+    FileData {
+        found: bool,
+        bytes: Vec<u8>,
+    },
+    Ok,
+    Error(String),
+}
+
 pub fn encode(msg: &SyncMessage) -> Result<Vec<u8>, ProtoError> {
     Ok(postcard::to_stdvec(msg)?)
 }
 
 pub fn decode(bytes: &[u8]) -> Result<SyncMessage, ProtoError> {
+    Ok(postcard::from_bytes(bytes)?)
+}
+
+pub fn encode_request(req: &WireRequest) -> Result<Vec<u8>, ProtoError> {
+    Ok(postcard::to_stdvec(req)?)
+}
+
+pub fn decode_request(bytes: &[u8]) -> Result<WireRequest, ProtoError> {
+    Ok(postcard::from_bytes(bytes)?)
+}
+
+pub fn encode_response(resp: &WireResponse) -> Result<Vec<u8>, ProtoError> {
+    Ok(postcard::to_stdvec(resp)?)
+}
+
+pub fn decode_response(bytes: &[u8]) -> Result<WireResponse, ProtoError> {
     Ok(postcard::from_bytes(bytes)?)
 }
 
@@ -158,5 +231,24 @@ mod tests {
         };
         let bytes = encode(&msg).unwrap();
         assert_eq!(decode(&bytes).unwrap(), msg);
+    }
+
+    #[test]
+    fn wire_request_response_roundtrip() {
+        let req = WireRequest::PutFile {
+            rel_path: "Music/Test/song.mp3".into(),
+            bytes: vec![1, 2, 3, 4],
+        };
+        assert_eq!(decode_request(&encode_request(&req).unwrap()).unwrap(), req);
+
+        let resp = WireResponse::Pong {
+            device_name: "Kompakt".into(),
+            free_bytes: Some(12_000_000_000),
+            total_bytes: Some(32_000_000_000),
+        };
+        assert_eq!(
+            decode_response(&encode_response(&resp).unwrap()).unwrap(),
+            resp
+        );
     }
 }

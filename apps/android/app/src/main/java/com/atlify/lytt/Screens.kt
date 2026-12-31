@@ -3,8 +3,10 @@
 package com.atlify.lytt
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -25,7 +27,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -68,6 +72,7 @@ import androidx.compose.ui.graphics.Color
 import com.atlify.core.AtlifyAppearance
 import com.atlify.eink.ui.AtlifyIcons
 import com.atlify.eink.ui.LocalEinkPalette
+import com.atlify.scanner.QrScanner
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -143,6 +148,8 @@ private sealed interface Screen {
     data object ConfirmClearQueue : Screen
     data object NeedWriteAccess : Screen
     data object Settings : Screen
+    data object DesktopSync : Screen
+    data object ScanDesktopQr : Screen
 }
 
 @Composable
@@ -157,7 +164,16 @@ fun MusicApp(
     bookSort: SortOrder,
     bookStatus: StatusFilter,
     appearance: AtlifyAppearance,
+    syncState: UiSyncState,
     onAppearanceChange: (AtlifyAppearance) -> Unit,
+    onToggleDesktopSync: (Boolean) -> Unit,
+    onToggleDirectOnly: (Boolean) -> Unit,
+    onRequestCameraForScan: (() -> Unit) -> Unit,
+    onBeginPairing: () -> Unit,
+    onCancelPairing: () -> Unit,
+    onScannedDesktopTicket: (String) -> Unit,
+    onCopyTicket: (String) -> Unit,
+    onRevokePeer: (String) -> Unit,
     onRequestPermission: () -> Unit,
     onOpenAllFilesSettings: () -> Unit,
     onMusicSortChange: (SortOrder) -> Unit,
@@ -522,10 +538,41 @@ fun MusicApp(
         Screen.Settings -> {
             SettingsScreen(
                 appearance = appearance,
+                syncState = syncState,
                 onAppearanceChange = onAppearanceChange,
+                onOpenDesktopSync = { push(Screen.DesktopSync) },
                 canWriteFiles = canWriteFiles,
                 onOpenAllFilesSettings = onOpenAllFilesSettings,
                 onBack = { pop() },
+            )
+            return
+        }
+        Screen.DesktopSync -> {
+            DesktopSyncScreen(
+                state = syncState,
+                onBack = { pop() },
+                onToggleSync = onToggleDesktopSync,
+                onToggleDirectOnly = onToggleDirectOnly,
+                onScanDesktopQr = {
+                    onRequestCameraForScan {
+                        push(Screen.ScanDesktopQr)
+                    }
+                },
+                onBeginPairing = onBeginPairing,
+                onCancelPairing = onCancelPairing,
+                onCopyTicket = onCopyTicket,
+                onRevokePeer = onRevokePeer,
+            )
+            return
+        }
+        Screen.ScanDesktopQr -> {
+            ScanDesktopQrScreen(
+                onBack = { pop() },
+                onScanned = { ticket ->
+                    pop()
+                    onScannedDesktopTicket(ticket)
+                },
+                onUnavailable = { pop() },
             )
             return
         }
@@ -617,6 +664,7 @@ fun MusicApp(
                         currentPath = playback.currentTrack?.path,
                         onSearch = { push(Screen.Search) },
                         onSort = { push(Screen.MusicSort) },
+                        onSettings = { push(Screen.Settings) },
                         onPlay = { list, idx ->
                             val alreadyPlaying = list.getOrNull(idx)?.path == playback.currentTrack?.path && playback.isPlaying
                             onPlayContext("Music", list, idx)
@@ -641,6 +689,7 @@ fun MusicApp(
                         currentPath = playback.currentTrack?.path,
                         onSearch = { push(Screen.Search) },
                         onFilterSort = { push(Screen.PodcastFilterSort) },
+                        onSettings = { push(Screen.Settings) },
                         onPlay = { list, idx ->
                             val alreadyPlaying = list.getOrNull(idx)?.path == playback.currentTrack?.path && playback.isPlaying
                             onPlayContext("Podcasts", list, idx)
@@ -665,6 +714,7 @@ fun MusicApp(
                         currentPath = playback.currentTrack?.path,
                         onSearch = { push(Screen.Search) },
                         onFilterSort = { push(Screen.BookFilterSort) },
+                        onSettings = { push(Screen.Settings) },
                         onPlay = { contextName, list, idx ->
                             val alreadyPlaying = list.getOrNull(idx)?.path == playback.currentTrack?.path && playback.isPlaying
                             onPlayContext(contextName, list, idx)
@@ -773,6 +823,7 @@ private fun MusicTabScreen(
     currentPath: String?,
     onSearch: () -> Unit,
     onSort: () -> Unit,
+    onSettings: () -> Unit,
     onPlay: (List<Track>, Int) -> Unit,
     onOpenGroup: (GroupKind, String) -> Unit,
     onToggleListened: (Track) -> Unit,
@@ -804,6 +855,9 @@ private fun MusicTabScreen(
                     if (songs.isNotEmpty()) {
                         IconButton(onClick = { editing = true }) { Icon(Icons.Filled.Edit, "Edit") }
                     }
+                }
+                IconButton(onClick = onSettings) {
+                    Icon(AtlifyIcons.Settings, "Settings", modifier = Modifier.size(22.dp))
                 }
             }
         }
@@ -911,6 +965,7 @@ private fun PodcastsTabScreen(
     currentPath: String?,
     onSearch: () -> Unit,
     onFilterSort: () -> Unit,
+    onSettings: () -> Unit,
     onPlay: (List<Track>, Int) -> Unit,
     onOpenShow: (String) -> Unit,
     onToggleListened: (Track) -> Unit,
@@ -945,6 +1000,9 @@ private fun PodcastsTabScreen(
                     if (episodes.isNotEmpty()) {
                         IconButton(onClick = { editing = true }) { Icon(Icons.Filled.Edit, "Edit") }
                     }
+                }
+                IconButton(onClick = onSettings) {
+                    Icon(AtlifyIcons.Settings, "Settings", modifier = Modifier.size(22.dp))
                 }
             }
         }
@@ -1054,6 +1112,7 @@ private fun AudiobooksTabScreen(
     currentPath: String?,
     onSearch: () -> Unit,
     onFilterSort: () -> Unit,
+    onSettings: () -> Unit,
     onPlay: (String, List<Track>, Int) -> Unit,
     onOpenBook: (String) -> Unit,
     onToggleListened: (Track) -> Unit,
@@ -1088,6 +1147,9 @@ private fun AudiobooksTabScreen(
                     if (files.isNotEmpty()) {
                         IconButton(onClick = { editing = true }) { Icon(Icons.Filled.Edit, "Edit") }
                     }
+                }
+                IconButton(onClick = onSettings) {
+                    Icon(AtlifyIcons.Settings, "Settings", modifier = Modifier.size(22.dp))
                 }
             }
         }
@@ -2139,22 +2201,43 @@ private fun ConfirmScreen(
 @Composable
 private fun SettingsScreen(
     appearance: AtlifyAppearance,
+    syncState: UiSyncState,
     onAppearanceChange: (AtlifyAppearance) -> Unit,
+    onOpenDesktopSync: () -> Unit,
     canWriteFiles: Boolean,
     onOpenAllFilesSettings: () -> Unit,
     onBack: () -> Unit,
 ) {
+    val syncDetail = when {
+        !syncState.enabled -> "Off"
+        syncState.connectedCount > 0 -> {
+            val path = if (syncState.directPeers > 0) "Direct P2P" else "Relayed"
+            "Connected · $path"
+        }
+        syncState.directOnly -> "Listening · Local only"
+        syncState.running -> "Listening"
+        else -> "Starting…"
+    }
+
     Column(Modifier.fillMaxSize().background(LocalEinkPalette.current.canvas)) {
         AppBar("Settings", onBack = onBack)
         Column(
             Modifier
                 .weight(1f)
-                .verticalScroll(rememberScrollState())
-                .padding(Gutter),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+                .verticalScroll(rememberScrollState()),
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextMMD("Appearance", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            SettingsNavRow(
+                title = "Desktop Sync",
+                detail = syncDetail,
+                onClick = onOpenDesktopSync,
+            )
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Gutter, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                TextMMD("Appearance", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AtlifyAppearance.entries.forEach { option ->
                         ChoiceButton(option.label, option == appearance, Modifier.weight(1f)) {
@@ -2163,28 +2246,181 @@ private fun SettingsScreen(
                     }
                 }
             }
-            DottedDivider(inset = 0.dp)
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextMMD("Storage", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                TextMMD(
-                    if (canWriteFiles) {
-                        "All files access enabled. Lytt can edit .m3u8 playlists and delete tracks."
+            DottedDivider()
+            SettingsNavRow(
+                title = "Storage access",
+                detail = if (canWriteFiles) "All files allowed" else "Action needed",
+                onClick = onOpenAllFilesSettings,
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Gutter, vertical = 16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextMMD("Lytt", style = MaterialTheme.typography.bodyMedium)
+                TextMMD("v0.1.0", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DesktopSyncScreen(
+    state: UiSyncState,
+    onBack: () -> Unit,
+    onToggleSync: (Boolean) -> Unit,
+    onToggleDirectOnly: (Boolean) -> Unit,
+    onScanDesktopQr: () -> Unit,
+    onBeginPairing: () -> Unit,
+    onCancelPairing: () -> Unit,
+    onCopyTicket: (String) -> Unit,
+    onRevokePeer: (String) -> Unit,
+) {
+    val palette = LocalEinkPalette.current
+    Column(Modifier.fillMaxSize().background(palette.canvas)) {
+        AppBar("Desktop Sync", onBack = onBack)
+        Column(
+            Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            SettingsSwitchRow("Desktop sync", state.enabled, onToggleSync)
+
+            if (state.enabled) {
+                SettingsSwitchRow("Local / direct only", state.directOnly, onToggleDirectOnly)
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(Gutter),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    TextMMD(
+                        text = if (state.running) {
+                            if (state.connectedCount > 0) {
+                                val path = if (state.directPeers > 0) "Direct P2P" else "Relayed"
+                                "Connected · $path"
+                            } else if (state.directOnly) {
+                                "Listening · Local only"
+                            } else {
+                                "Listening"
+                            }
+                        } else {
+                            "Starting…"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    if (!state.statusNotice.isNullOrBlank()) {
+                        TextMMD(
+                            text = state.statusNotice,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+
+                    if (state.pairingTicket != null) {
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            QrCodeView(state.pairingTicket, size = 210.dp)
+                        }
+                        TextMMD(
+                            text = "Expires in ${state.pairingSecondsLeft}s",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(BorderStroke(1.5.dp, palette.ink), RoundedCornerShape(6.dp))
+                                .padding(10.dp),
+                        ) {
+                            SelectionContainer {
+                                TextMMD(
+                                    text = state.pairingTicket,
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            PrimaryButton("Copy ticket", Modifier.weight(1f)) {
+                                onCopyTicket(state.pairingTicket)
+                            }
+                            SecondaryButton("Cancel", Modifier.weight(1f), onClick = onCancelPairing)
+                        }
                     } else {
-                        "Allow all files access so Lytt can edit .m3u8 playlists and delete tracks."
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                if (!canWriteFiles) {
-                    SecondaryButton("Open Storage Settings", Modifier.fillMaxWidth(), onClick = onOpenAllFilesSettings)
+                        PrimaryButton("Scan desktop QR", Modifier.fillMaxWidth(), onClick = onScanDesktopQr)
+                        SecondaryButton("Show phone ticket", Modifier.fillMaxWidth(), onClick = onBeginPairing)
+                    }
+                }
+
+                SolidRule()
+                if (state.peers.isEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = Gutter, vertical = 16.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        TextMMD("Paired desktops", style = MaterialTheme.typography.titleMedium)
+                        TextMMD("None", style = MaterialTheme.typography.bodyMedium)
+                    }
+                } else {
+                    for (peer in state.peers) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = Gutter, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                TextMMD(peer.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+                                TextMMD("${peer.endpointId.take(12)}…", style = MaterialTheme.typography.bodySmall)
+                            }
+                            SecondaryButton("Revoke") { onRevokePeer(peer.endpointId) }
+                        }
+                        DottedDivider()
+                    }
                 }
             }
         }
-        SolidRule()
-        Row(
-            Modifier.fillMaxWidth().padding(Gutter),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+    }
+}
+
+@Composable
+private fun ScanDesktopQrScreen(
+    onBack: () -> Unit,
+    onScanned: (String) -> Unit,
+    onUnavailable: () -> Unit,
+) {
+    Column(Modifier.fillMaxSize().background(LocalEinkPalette.current.canvas)) {
+        AppBar("Scan desktop QR", onBack = onBack)
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = Gutter, vertical = 8.dp),
         ) {
-            PrimaryButton("Done", Modifier.weight(1f), onClick = onBack)
+            TextMMD(
+                text = "Point at the QR code in Lytt on your computer",
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(bottom = 8.dp),
+            )
+            QrScanner(
+                starting = "Starting camera…",
+                onRead = { text ->
+                    val trimmed = text.trim()
+                    if (trimmed.startsWith("atlify1_")) {
+                        onScanned(trimmed)
+                        true
+                    } else {
+                        false
+                    }
+                },
+                onUnavailable = onUnavailable,
+                modifier = Modifier.weight(1f),
+            )
         }
     }
 }

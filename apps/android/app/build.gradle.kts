@@ -10,6 +10,7 @@ android {
     namespace = "com.atlify.lytt"
     compileSdk = 35
     buildToolsVersion = "34.0.0"
+    ndkVersion = "27.1.12297006"
 
     defaultConfig {
         applicationId = "com.atlify.lytt"
@@ -17,13 +18,25 @@ android {
         targetSdk = 31
         versionCode = (project.findProperty("versionCode")?.toString()?.toIntOrNull()) ?: 1000
         versionName = project.findProperty("versionName")?.toString() ?: "0.1.0"
+        ndk {
+            abiFilters += if (project.hasProperty("emulator")) listOf("arm64-v8a", "x86_64") else listOf("arm64-v8a")
+        }
+    }
+
+    sourceSets {
+        getByName("main") {
+            java.srcDir("src/main/rust-gen")
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             signingConfig = signingConfigs.getByName("debug")
         }
     }
@@ -43,6 +56,7 @@ dependencies {
     implementation(libs.atlify.runtime)
     implementation(libs.atlify.scanner)
     implementation(libs.atlify.eink.ui)
+    implementation("com.google.zxing:core:3.5.3")
     implementation(libs.androidx.compose.material.icons.extended)
     implementation(libs.androidx.media)
     implementation(libs.kotlinx.coroutines.android)

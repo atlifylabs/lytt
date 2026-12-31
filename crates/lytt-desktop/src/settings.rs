@@ -1,11 +1,10 @@
-//! The settings page.
+//! The settings page: Iroh 1.7 P2P pairing, sync preferences, appearance, tools, and about.
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lytt_core::naming::format_bytes;
@@ -13,6 +12,8 @@ use lytt_core::{AudioQuality, ThemeChoice, ToolsActivity};
 
 use crate::app::Lytt;
 use crate::format;
+use crate::icons::{LyttIcon, icon};
+use crate::theme::MONO_FONT_FAMILY;
 
 impl Lytt {
     pub(crate) fn render_settings(
@@ -20,21 +21,12 @@ impl Lytt {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let iroh_section = self.iroh_sync_section(cx);
+        let tools_section = self.tools_section(cx);
+        let about_section = self.about_section(cx);
         let theme = cx.theme();
         let settings = self.settings.clone();
         let phone = format::device_name(&self.device);
-        let wifi_help = match (settings.wifi, self.engine.wifi_address()) {
-            (false, _) => {
-                "Reach the phone without the cable while both are on the same Wi-Fi \
-                 network. Plug it in once to set this up, and once more whenever the \
-                 phone has been restarted."
-            }
-            (true, None) => "Not set up yet: plug the phone in once, with its Wi-Fi switched on.",
-            (true, Some(_)) => {
-                "Set up. Lytt finds the phone by itself while both are on the same \
-                 Wi-Fi network. Plug it in once more whenever the phone has been restarted."
-            }
-        };
 
         let library = h_flex()
             .gap_2()
@@ -60,7 +52,7 @@ impl Lytt {
                 Button::new("open-library")
                     .ghost()
                     .small()
-                    .icon(Icon::new(IconName::FolderOpen))
+                    .icon(icon(LyttIcon::FolderOpen))
                     .tooltip("Open the folder")
                     .on_click(cx.listener(|this, _, _, cx| this.open_library_folder(cx))),
             );
@@ -100,7 +92,6 @@ impl Lytt {
             }),
         );
 
-        // One switch: what it is called, what it does, and which setting it flips.
         let toggle = |id: &'static str,
                       on: bool,
                       change: fn(&mut lytt_core::Settings, bool)|
@@ -131,29 +122,21 @@ impl Lytt {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Settings"),
                     )
+                    .child(iroh_section)
                     .child(
                         section(format!("On the {phone}"), cx)
                             .child(row(
                                 "Send straight away",
-                                "Whatever you pick is sent as soon as it has downloaded, or as \
-                                 soon as the phone is connected. Turn off to send by hand.",
+                                "Whatever you pick is sent over Iroh as soon as it has downloaded, \
+                                 or as soon as your Kompakt comes online. Turn off to send by hand.",
                                 toggle("auto-send", settings.auto_send, |s, on| s.auto_send = on),
-                                false,
-                                cx,
-                            ))
-                            .child(row(
-                                "Connect over Wi-Fi",
-                                wifi_help,
-                                toggle("wifi", settings.wifi, |s, on| s.wifi = on),
                                 false,
                                 cx,
                             ))
                             .child(row(
                                 "Sort into Music and Podcasts",
                                 "Shows and channels go to the phone's Podcasts folder, songs \
-                                 and playlists to Music. Turn off to put everything in Music. \
-                                 What is already on the phone is moved the next time it is \
-                                 connected.",
+                                 and playlists to Music. Turn off to put everything in Music.",
                                 toggle("device-categories", settings.device_categories, |s, on| {
                                     s.device_categories = on
                                 }),
@@ -173,8 +156,7 @@ impl Lytt {
                             .child(row(
                                 "Date in front of episode titles",
                                 "Titles become “2026-11-14 Episode name”, which keeps a show in \
-                                 order in the phone's player. Changing this also renames what \
-                                 is already on the phone, the next time it is connected.",
+                                 order in the phone's player.",
                                 toggle("date-prefix", settings.date_prefix_titles, |s, on| {
                                     s.date_prefix_titles = on
                                 }),
@@ -224,16 +206,335 @@ impl Lytt {
                     )
                     .child(section("Appearance", cx).child(row(
                         "Theme",
-                        "Light, dark, or whatever Windows is using.",
+                        "Light, dark, or whatever your system is using.",
                         appearance.into_any_element(),
                         false,
                         cx,
                     )))
-                    .child(self.tools_section(cx)),
+                    .child(tools_section)
+                    .child(about_section),
             )
     }
 
-    fn tools_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn iroh_sync_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let status = self.sync_status.clone();
+        let peers = self.paired_peers.clone();
+        let qr_path = self.pairing_qr_path.clone();
+        let ticket = self.pairing_ticket.clone();
+        let secs_left = self
+            .pairing_expires_at_ms
+            .saturating_sub(atlify_identity::now_epoch_ms())
+            / 1000;
+        let endpoint_id = status.endpoint_id.clone();
+        let endpoint_short = if endpoint_id.len() > 20 {
+            format!(
+                "{}…{}",
+                &endpoint_id[..12],
+                &endpoint_id[endpoint_id.len() - 6..]
+            )
+        } else {
+            endpoint_id.clone()
+        };
+
+        let status_dot = if status.connected_peers > 0 {
+            rgb(0x22C55E).into()
+        } else if !peers.is_empty() {
+            theme.warning
+        } else {
+            theme.muted_foreground.opacity(0.45)
+        };
+        let status_label = if status.connected_peers > 0 {
+            if status.direct_peers > 0 {
+                "Connected · Direct P2P".to_string()
+            } else {
+                "Connected · Atlify Relay".to_string()
+            }
+        } else if !peers.is_empty() {
+            if status.direct_only {
+                "Listening · Local only".to_string()
+            } else {
+                "Waiting for Kompakt".to_string()
+            }
+        } else {
+            "Not paired".to_string()
+        };
+
+        let id_copied = self.copied_key == Some("desktop-id");
+        let ticket_copied = self.copied_key == Some("pair-ticket");
+        let endpoint_for_copy = endpoint_id.clone();
+
+        section("Kompakt Sync (Iroh P2P)", cx)
+            .child(
+                h_flex()
+                    .py_3()
+                    .gap_4()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.6))
+                    .child(
+                        h_flex()
+                            .gap_2p5()
+                            .items_center()
+                            .child(div().size(px(8.)).rounded_full().bg(status_dot))
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(status_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("End-to-end encrypted peer-to-peer sync over Iroh 1.7 QUIC. No USB cable or central server."),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_none()
+                            .when(ticket.is_none(), |btns| {
+                                btns.child(
+                                    Button::new("pair-qr-btn")
+                                        .primary()
+                                        .small()
+                                        .icon(icon(LyttIcon::QrCode))
+                                        .label("Pair Kompakt")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.start_pairing(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("paste-ticket-btn")
+                                        .small()
+                                        .label("Paste ticket")
+                                        .on_click(cx.listener(|_this, _, window, cx| {
+                                            let view = cx.entity().clone();
+                                            crate::dialogs::prompt_text(
+                                                window,
+                                                cx,
+                                                "Pair with Kompakt ticket",
+                                                "atlify1_…",
+                                                "",
+                                                "Pair",
+                                                move |raw, window, cx| {
+                                                    view.update(cx, |this, cx| {
+                                                        this.pair_with_pasted_ticket(
+                                                            raw, window, cx,
+                                                        );
+                                                    });
+                                                },
+                                            );
+                                        })),
+                                )
+                            })
+                            .when(ticket.is_some(), |btns| {
+                                btns.child(
+                                    Button::new("cancel-qr-btn")
+                                        .small()
+                                        .label("Cancel QR")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_pairing(cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .when_some(qr_path.zip(ticket), |sec, (path, ticket_str)| {
+                let ticket_copy = ticket_str.clone();
+                sec.child(
+                    h_flex()
+                        .my_3()
+                        .p_4()
+                        .gap_5()
+                        .items_center()
+                        .rounded(theme.radius_lg)
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.popover)
+                        .child(
+                            div()
+                                .p_2()
+                                .rounded(px(8.))
+                                .bg(rgb(0xFFFFFF))
+                                .flex_none()
+                                .child(img(path).w(px(196.)).h(px(196.))),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Scan with Lytt on your Kompakt"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Open Lytt -> Settings -> Desktop Sync -> Scan desktop QR on your Kompakt."),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("Expires in {secs_left}s")),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .pt_1()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded(px(4.))
+                                                .bg(theme.muted)
+                                                .font_family(MONO_FONT_FAMILY)
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(ticket_str),
+                                        )
+                                        .child(
+                                            Button::new("copy-pair-ticket")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(icon(if ticket_copied {
+                                                    LyttIcon::Check
+                                                } else {
+                                                    LyttIcon::Copy
+                                                }))
+                                                .tooltip("Copy pairing ticket")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.copy_with_feedback(
+                                                        "pair-ticket",
+                                                        ticket_copy.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+            .child(row(
+                "Local / direct only",
+                "Disable relay servers and connect only directly over your local network.",
+                Switch::new("iroh-direct-only")
+                    .checked(status.direct_only)
+                    .on_click(cx.listener(|this, on: &bool, window, cx| {
+                        this.toggle_direct_only(*on, window, cx);
+                    }))
+                    .into_any_element(),
+                false,
+                cx,
+            ))
+            .child(row(
+                "Desktop Endpoint ID",
+                "Cryptographic Ed25519 identity of this computer on Iroh.",
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        div()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(endpoint_short),
+                    )
+                    .child(
+                        Button::new("copy-desktop-id")
+                            .ghost()
+                            .xsmall()
+                            .icon(icon(if id_copied {
+                                LyttIcon::Check
+                            } else {
+                                LyttIcon::Copy
+                            }))
+                            .tooltip("Copy endpoint ID")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.copy_with_feedback(
+                                    "desktop-id",
+                                    endpoint_for_copy.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .into_any_element(),
+                false,
+                cx,
+            ))
+            .when(!peers.is_empty(), |sec| {
+                let mut list = v_flex().py_2().gap_1();
+                for peer in peers {
+                    let pid = peer.endpoint_id.clone();
+                    let short_id = if pid.len() > 16 {
+                        format!("{}…", &pid[..12])
+                    } else {
+                        pid.clone()
+                    };
+                    let is_online = status
+                        .active_peer_id
+                        .as_deref()
+                        .is_some_and(|a| a == peer.endpoint_id);
+                    list = list.child(
+                        h_flex()
+                            .py_1p5()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                div()
+                                    .size(px(7.))
+                                    .rounded_full()
+                                    .bg(if is_online {
+                                        Hsla::from(rgb(0x22C55E))
+                                    } else {
+                                        theme.muted_foreground.opacity(0.4)
+                                    }),
+                            )
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(peer.name))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(short_id),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("revoke-{pid}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(icon(LyttIcon::Unlink))
+                                    .tooltip("Unlink device")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.revoke_peer(pid.clone(), window, cx);
+                                    })),
+                            ),
+                    );
+                }
+                sec.child(list)
+            })
+            .into_any_element()
+    }
+
+    fn tools_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let tools = self.tools.clone();
         let working = !matches!(self.tools_activity, ToolsActivity::Idle);
@@ -245,7 +546,7 @@ impl Lytt {
                 .items_center()
                 .py_1p5()
                 .child(
-                    Icon::new(if ok { IconName::Check } else { IconName::Minus })
+                    icon(if ok { LyttIcon::Check } else { LyttIcon::Minus })
                         .size_4()
                         .text_color(if ok {
                             theme.primary
@@ -305,71 +606,99 @@ impl Lytt {
             }
         };
 
-        section("Helper tools", cx).child(
-            v_flex()
-                .py_3()
-                .gap_0p5()
-                .child(
-                    div()
-                        .pb_2()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(
-                            "Lytt uses these free tools behind the scenes. Podcasts need \
-                                 none of them; video sites need the first three.",
-                        ),
-                )
-                .child(line(
-                    "yt-dlp",
-                    "Reads video sites such as YouTube",
-                    tools.ytdlp.clone(),
-                ))
-                .child(line(
-                    "ffmpeg",
-                    "Converts audio to MP3",
-                    tools.ffmpeg.then(|| "Installed".to_string()),
-                ))
-                .child(line(
-                    "JavaScript",
-                    "Needed by yt-dlp for YouTube",
-                    tools.js_runtime.clone(),
-                ))
-                .child(line(
-                    "adb",
-                    "Copies files to the phone",
-                    tools.adb.then(|| "Installed".to_string()),
-                ))
-                .children(activity)
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .pt_3()
-                        .when(!tools.media_ready(), |buttons| {
-                            buttons.child(
-                                Button::new("setup-tools")
-                                    .small()
-                                    .primary()
-                                    .label("Install what's missing")
-                                    .disabled(working)
-                                    .on_click(
-                                        cx.listener(|this, _, _, _| this.engine.setup_tools()),
-                                    ),
-                            )
-                        })
-                        .when(tools.ytdlp.is_some(), |buttons| {
-                            buttons.child(
-                                Button::new("update-ytdlp")
-                                    .small()
-                                    .label("Update yt-dlp")
-                                    .tooltip("Do this if video downloads start failing")
-                                    .disabled(working)
-                                    .on_click(
-                                        cx.listener(|this, _, _, _| this.engine.update_ytdlp()),
-                                    ),
-                            )
-                        }),
-                ),
-        )
+        section("Helper tools", cx)
+            .child(
+                v_flex()
+                    .py_3()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .pb_2()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "Lytt uses these free tools behind the scenes for video sites. \
+                             RSS podcasts and Iroh device sync need none of them.",
+                            ),
+                    )
+                    .child(line(
+                        "yt-dlp",
+                        "Reads video sites such as YouTube",
+                        tools.ytdlp.clone(),
+                    ))
+                    .child(line(
+                        "ffmpeg",
+                        "Converts audio to MP3",
+                        tools.ffmpeg.then(|| "Installed".to_string()),
+                    ))
+                    .child(line(
+                        "JavaScript",
+                        "Needed by yt-dlp for YouTube",
+                        tools.js_runtime.clone(),
+                    ))
+                    .children(activity)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .pt_3()
+                            .when(!tools.media_ready(), |buttons| {
+                                buttons.child(
+                                    Button::new("setup-tools")
+                                        .small()
+                                        .primary()
+                                        .label("Install what's missing")
+                                        .disabled(working)
+                                        .on_click(
+                                            cx.listener(|this, _, _, _| this.engine.setup_tools()),
+                                        ),
+                                )
+                            })
+                            .when(tools.ytdlp.is_some(), |buttons| {
+                                buttons.child(
+                                    Button::new("update-ytdlp")
+                                        .small()
+                                        .label("Update yt-dlp")
+                                        .tooltip("Do this if video downloads start failing")
+                                        .disabled(working)
+                                        .on_click(
+                                            cx.listener(|this, _, _, _| this.engine.update_ytdlp()),
+                                        ),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn about_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        section("About", cx)
+            .child(
+                h_flex()
+                    .py_3()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(concat!(
+                                "Lytt v",
+                                env!("CARGO_PKG_VERSION"),
+                                "  ·  Apache-2.0"
+                            )),
+                    )
+                    .child(
+                        Button::new("lytt-github")
+                            .ghost()
+                            .xsmall()
+                            .icon(icon(LyttIcon::GitHub))
+                            .label("atlifylabs/lytt")
+                            .on_click(|_, _, cx| cx.open_url("https://github.com/atlifylabs/lytt")),
+                    ),
+            )
+            .into_any_element()
     }
 }
 

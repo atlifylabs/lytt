@@ -372,8 +372,20 @@ impl DeviceInfo {
     /// True when the phone is reached over the network, not the cable.
     /// adb names such a connection by its address (`192.168.1.20:5555`) or,
     /// for Android's own wireless debugging, by a `._adb-tls-connect` name.
+    pub fn is_iroh_direct(&self) -> bool {
+        self.serial.starts_with("iroh:direct:")
+    }
+
+    pub fn is_iroh_relay(&self) -> bool {
+        self.serial.starts_with("iroh:relay:")
+    }
+
+    pub fn is_iroh(&self) -> bool {
+        self.serial.starts_with("iroh:")
+    }
+
     pub fn over_wifi(&self) -> bool {
-        self.serial.contains(':') || self.serial.contains("._adb")
+        !self.is_iroh() && (self.serial.contains(':') || self.serial.contains("._adb"))
     }
 }
 

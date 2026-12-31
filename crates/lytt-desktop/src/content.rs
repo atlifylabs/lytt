@@ -1,11 +1,10 @@
 //! The main area: a subscription, the latest episodes, or what is on the phone.
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex, v_virtual_list,
+    ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex, v_virtual_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -235,7 +234,7 @@ impl Lytt {
             Button::new(id)
                 .ghost()
                 .small()
-                .icon(Icon::new(IconName::Trash))
+                .icon(crate::icons::icon(crate::icons::LyttIcon::Trash))
                 .label(format!("Remove listened ({count})"))
                 .tooltip(format!(
                     "Delete listened items in this view from the {phone}"
@@ -273,7 +272,7 @@ impl Lytt {
                 Button::new("sync-phone")
                     .ghost()
                     .small()
-                    .icon(Icon::new(IconName::RefreshCw))
+                    .icon(crate::icons::icon(crate::icons::LyttIcon::RefreshCw))
                     .label("Refresh")
                     .tooltip(format!("Re-check what is on the {phone}"))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -300,7 +299,7 @@ impl Lytt {
                 Button::new("clear-failed")
                     .ghost()
                     .small()
-                    .icon(Icon::new(IconName::Trash))
+                    .icon(crate::icons::icon(crate::icons::LyttIcon::Trash))
                     .label("Clear failed")
                     .tooltip("Delete all failed downloads from this list")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -316,7 +315,7 @@ impl Lytt {
                 Button::new("copy-to-folder")
                     .ghost()
                     .small()
-                    .icon(Icon::new(IconName::Copy))
+                    .icon(crate::icons::icon(crate::icons::LyttIcon::Copy))
                     .label("Copy to folder…")
                     .tooltip("Copy what is waiting to an SD card or any folder instead")
                     .on_click(cx.listener(|this, _, window, cx| this.copy_to_folder(window, cx)))
@@ -328,7 +327,7 @@ impl Lytt {
                 Button::new("open-folder")
                     .ghost()
                     .small()
-                    .icon(Icon::new(IconName::FolderOpen))
+                    .icon(crate::icons::icon(crate::icons::LyttIcon::FolderOpen))
                     .label("Open folder")
                     .on_click(cx.listener(|this, _, _, cx| this.open_library_folder(cx)))
                     .into_any_element(),
@@ -348,7 +347,7 @@ impl Lytt {
                 Button::new("playlist-download-all")
                     .primary()
                     .small()
-                    .icon(Icon::new(IconName::ArrowDownToLine))
+                    .icon(crate::icons::icon(crate::icons::LyttIcon::ArrowDownToLine))
                     .label(format!("Put {missing} on {phone}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.engine.download_playlist(pid);
@@ -394,7 +393,7 @@ impl Lytt {
             Button::new("playlist-delete")
                 .ghost()
                 .small()
-                .icon(Icon::new(IconName::Trash))
+                .icon(crate::icons::icon(crate::icons::LyttIcon::Trash))
                 .label("Delete")
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let engine = this.engine.clone();
@@ -464,7 +463,7 @@ impl Lytt {
         let take = if feed.kind.is_collection() {
             Button::new("take-all")
                 .small()
-                .icon(Icon::new(IconName::ArrowDownToLine))
+                .icon(crate::icons::icon(crate::icons::LyttIcon::ArrowDownToLine))
                 .label(if takeable == feed.episode_count as usize {
                     format!("Put all {takeable} on the {phone}")
                 } else {
@@ -475,7 +474,7 @@ impl Lytt {
         } else {
             Button::new("take-latest")
                 .small()
-                .icon(Icon::new(IconName::ArrowDownToLine))
+                .icon(crate::icons::icon(crate::icons::LyttIcon::ArrowDownToLine))
                 .label(format!("Put the latest 3 on the {phone}"))
                 .disabled(takeable == 0)
                 .on_click(cx.listener(|this, _, _, cx| this.take(Some(3), cx)))
@@ -529,7 +528,10 @@ impl Lytt {
                                         .items_center()
                                         .text_xs()
                                         .text_color(theme.warning)
-                                        .child(Icon::new(IconName::CircleAlert).size_3p5())
+                                        .child(
+                                            crate::icons::icon(crate::icons::LyttIcon::CircleAlert)
+                                                .size_3p5(),
+                                        )
                                         .child(
                                             div()
                                                 .truncate()
@@ -557,7 +559,7 @@ impl Lytt {
                             Button::new("save-as-playlist")
                                 .ghost()
                                 .small()
-                                .icon(Icon::new(IconName::Music))
+                                .icon(crate::icons::icon(crate::icons::LyttIcon::Music))
                                 .label("Save as playlist")
                                 .tooltip("Create a Kompakt playlist from these tracks")
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -575,7 +577,8 @@ impl Lytt {
                                 if refreshing {
                                     button.icon(Spinner::new())
                                 } else {
-                                    button.icon(Icon::new(IconName::RefreshCw))
+                                    button
+                                        .icon(crate::icons::icon(crate::icons::LyttIcon::RefreshCw))
                                 }
                             })
                             .label("Refresh")
@@ -586,7 +589,7 @@ impl Lytt {
                             Button::new("open-site")
                                 .ghost()
                                 .small()
-                                .icon(Icon::new(IconName::ExternalLink))
+                                .icon(crate::icons::icon(crate::icons::LyttIcon::ExternalLink))
                                 .label("Website")
                                 .on_click(move |_, _, cx| cx.open_url(&site)),
                         )
@@ -621,7 +624,7 @@ impl Lytt {
                 _ => "Nothing is listed here yet.",
             };
             return self
-                .empty_note(IconName::Inbox, text, cx)
+                .empty_note(crate::icons::LyttIcon::Inbox, text, cx)
                 .into_any_element();
         }
         div()
@@ -647,7 +650,7 @@ impl Lytt {
 
     pub(crate) fn empty_note(
         &self,
-        icon: IconName,
+        icon: crate::icons::LyttIcon,
         text: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -659,7 +662,7 @@ impl Lytt {
             .gap_3()
             .p_8()
             .child(
-                Icon::new(icon)
+                crate::icons::icon(icon)
                     .size_8()
                     .text_color(theme.muted_foreground.opacity(0.6)),
             )
@@ -704,7 +707,7 @@ impl Lytt {
             .gap_5()
             .p_8()
             .child(
-                Icon::new(IconName::Headphones)
+                crate::icons::icon(crate::icons::LyttIcon::Headphones)
                     .size_12()
                     .text_color(theme.foreground),
             )
@@ -737,7 +740,7 @@ impl Lytt {
                 Button::new("welcome-add")
                     .primary()
                     .rounded_full()
-                    .icon(Icon::new(IconName::Plus))
+                    .icon(crate::icons::icon(crate::icons::LyttIcon::Plus))
                     .label("Add your first link")
                     .on_click(cx.listener(|this, _, window, cx| this.open_add(window, cx))),
             )

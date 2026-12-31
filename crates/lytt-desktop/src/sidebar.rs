@@ -1,15 +1,14 @@
 //! The title bar and the left-hand column: views, subscriptions, the phone.
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lytt_core::naming::format_bytes;
-use lytt_core::{DeviceStatus, Feed, Playlist};
+use lytt_core::{Feed, Playlist};
 
 use crate::app::{Lytt, Selection};
 use crate::format;
@@ -52,7 +51,7 @@ impl Lytt {
                     .gap_2()
                     .items_center()
                     .child(
-                        Icon::new(IconName::Headphones)
+                        crate::icons::icon(crate::icons::LyttIcon::Headphones)
                             .size_4()
                             .text_color(theme.foreground),
                     )
@@ -79,7 +78,7 @@ impl Lytt {
                         Button::new("add")
                             .primary()
                             .small()
-                            .icon(Icon::new(IconName::Plus))
+                            .icon(crate::icons::icon(crate::icons::LyttIcon::Plus))
                             .label("Add")
                             .tooltip("Add a podcast, channel or link (Ctrl+N)")
                             .on_click(cx.listener(|this, _, window, cx| this.open_add(window, cx))),
@@ -92,7 +91,8 @@ impl Lytt {
                                 if refreshing {
                                     button.icon(Spinner::new())
                                 } else {
-                                    button.icon(Icon::new(IconName::RefreshCw))
+                                    button
+                                        .icon(crate::icons::icon(crate::icons::LyttIcon::RefreshCw))
                                 }
                             })
                             .tooltip("Check for new episodes (Ctrl+R)")
@@ -105,7 +105,7 @@ impl Lytt {
                         Button::new("settings")
                             .ghost()
                             .small()
-                            .icon(Icon::new(IconName::Settings))
+                            .icon(crate::icons::icon(crate::icons::LyttIcon::Settings))
                             .tooltip("Settings (Ctrl+,)")
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.select(Selection::Settings, cx)),
@@ -121,7 +121,7 @@ impl Lytt {
         let latest = self
             .nav_item(
                 "nav-latest",
-                IconName::Sparkles,
+                crate::icons::LyttIcon::Sparkles,
                 "Latest",
                 None,
                 Selection::Latest,
@@ -131,7 +131,7 @@ impl Lytt {
         let downloads = self
             .nav_item(
                 "nav-phone",
-                IconName::Smartphone,
+                crate::icons::LyttIcon::Smartphone,
                 "On Kompakt",
                 downloads_badge,
                 Selection::Phone,
@@ -169,7 +169,7 @@ impl Lytt {
                         Button::new("new-playlist")
                             .ghost()
                             .xsmall()
-                            .icon(Icon::new(IconName::Plus))
+                            .icon(crate::icons::icon(crate::icons::LyttIcon::Plus))
                             .tooltip("Create a new playlist")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let engine = this.engine.clone();
@@ -224,7 +224,7 @@ impl Lytt {
     fn nav_item(
         &self,
         id: &'static str,
-        icon: IconName,
+        icon: crate::icons::LyttIcon,
         label: &'static str,
         badge: Option<String>,
         target: Selection,
@@ -248,7 +248,11 @@ impl Lytt {
             .when(!active, |item| {
                 item.hover(|style| style.bg(theme.sidebar_accent.opacity(0.6)))
             })
-            .child(Icon::new(icon).size_4().text_color(theme.muted_foreground))
+            .child(
+                crate::icons::icon(icon)
+                    .size_4()
+                    .text_color(theme.muted_foreground),
+            )
             .child(div().flex_1().child(label))
             .when_some(badge, |item, badge| {
                 item.child(
@@ -286,7 +290,7 @@ impl Lytt {
                 item.hover(|style| style.bg(theme.sidebar_accent.opacity(0.6)))
             })
             .child(
-                Icon::new(IconName::Music)
+                crate::icons::icon(crate::icons::LyttIcon::Music)
                     .size_4()
                     .text_color(theme.muted_foreground),
             )
@@ -339,7 +343,7 @@ impl Lytt {
             )
             .when(feed.last_error.is_some(), |item| {
                 item.child(
-                    Icon::new(IconName::CircleAlert)
+                    crate::icons::icon(crate::icons::LyttIcon::CircleAlert)
                         .size_3p5()
                         .text_color(theme.warning),
                 )
@@ -358,18 +362,41 @@ impl Lytt {
             .on_click(cx.listener(move |this, _, _, cx| this.select(Selection::Feed(id), cx)))
     }
 
-    /// The phone: its status and, when there is something to send, the
-    /// button that sends it.
+    /// The paired Kompakt over Iroh 1.7 P2P: connection status, QR pairing entry,
+    /// and transfer progress.
     fn render_device_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let connected = self.phone_connected();
+        let paired = !self.paired_peers.is_empty();
         let waiting = self.waiting_for_phone;
         let transfer = self.transfer.clone();
 
-        let status_colour = match self.device {
-            DeviceStatus::Connected(_) => theme.link,
-            DeviceStatus::Unauthorized => theme.warning,
-            _ => theme.muted_foreground,
+        let dot_color = if connected {
+            rgb(0x22C55E).into()
+        } else if paired {
+            theme.warning
+        } else {
+            theme.muted_foreground.opacity(0.45)
+        };
+
+        let status_line = if connected {
+            format::device_line(&self.device)
+        } else if paired {
+            if self.sync_status.direct_only {
+                "Waiting · Local only".to_string()
+            } else {
+                "Waiting for Kompakt".to_string()
+            }
+        } else {
+            "Not paired · Iroh P2P".to_string()
+        };
+
+        let peer_title = if connected {
+            format::device_name(&self.device)
+        } else if let Some(first) = self.paired_peers.first() {
+            first.name.clone()
+        } else {
+            "Kompakt".to_string()
         };
 
         v_flex()
@@ -385,36 +412,44 @@ impl Lytt {
                     .gap_2p5()
                     .items_center()
                     .child(
-                        Icon::new(IconName::Smartphone)
-                            .size_5()
-                            .text_color(status_colour),
+                        div()
+                            .relative()
+                            .child(
+                                crate::icons::icon(crate::icons::LyttIcon::Smartphone)
+                                    .size_5()
+                                    .text_color(if connected {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .right_0()
+                                    .size(px(7.))
+                                    .rounded_full()
+                                    .bg(dot_color),
+                            ),
                     )
                     .child(
                         v_flex()
+                            .flex_1()
                             .min_w_0()
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child(format::device_name(&self.device)),
+                                    .truncate()
+                                    .child(peer_title),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .truncate()
-                                    .child(
-                                        if matches!(self.device, DeviceStatus::Disconnected)
-                                            && self.settings.wifi
-                                            && self.engine.wifi_address().is_none()
-                                        {
-                                            // Wi-Fi is switched on but was never
-                                            // set up, so waiting will not help.
-                                            "Plug in once to set up Wi-Fi".to_string()
-                                        } else {
-                                            format::device_line(&self.device)
-                                        },
-                                    ),
+                                    .child(status_line),
                             ),
                     ),
             )
@@ -451,39 +486,43 @@ impl Lytt {
                         ),
                 )
             })
-            // With automatic sending this only shows for a moment, or when a
-            // transfer was stopped; without it, it is how things get sent.
             .when(!transfer.active && connected && waiting > 0, |card| {
                 card.child(
                     Button::new("send-all")
                         .primary()
                         .small()
                         .w_full()
-                        .icon(Icon::new(IconName::Send))
-                        .label(format!("Send {waiting} now"))
-                        .tooltip("Send everything that is waiting (Ctrl+Enter)")
+                        .icon(crate::icons::icon(crate::icons::LyttIcon::Send))
+                        .label(format!("Send {waiting} over Iroh"))
+                        .tooltip("Send everything that is waiting over Iroh P2P (Ctrl+Enter)")
                         .on_click(cx.listener(|this, _, _, _| this.engine.send_to_device(None))),
                 )
             })
-            .when(!transfer.active && !connected && waiting > 0, |card| {
+            .when(
+                !transfer.active && !connected && paired && waiting > 0,
+                |card| {
+                    card.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "{waiting} queued. Syncs automatically when Kompakt comes online.",
+                            )),
+                    )
+                },
+            )
+            .when(!paired, |card| {
                 card.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!(
-                            "{waiting} waiting. {} sent when the phone is connected.",
-                            if waiting == 1 { "It is" } else { "They are" }
-                        )),
-                )
-            })
-            .when(matches!(self.device, DeviceStatus::NoAdb), |card| {
-                card.child(
-                    Button::new("install-adb")
+                    Button::new("pair-kompakt-sidebar")
+                        .primary()
                         .small()
                         .w_full()
-                        .label("Set up phone link")
-                        .tooltip("Downloads Android's adb tool (about 7 MB)")
-                        .on_click(cx.listener(|this, _, _, _| this.engine.install_adb())),
+                        .icon(crate::icons::icon(crate::icons::LyttIcon::QrCode))
+                        .label("Pair Kompakt")
+                        .tooltip("Show QR code to pair over Iroh P2P")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.start_pairing(window, cx)),
+                        ),
                 )
             })
     }

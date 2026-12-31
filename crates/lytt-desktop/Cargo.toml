@@ -13,13 +13,17 @@ self-update = ["atlify-updater/self-update"]
 [dependencies]
 anyhow.workspace = true
 async-channel.workspace = true
+atlify-identity.workspace = true
 atlify-updater.workspace = true
 chrono.workspace = true
 gpui-kit.workspace = true
+image.workspace = true
 log.workspace = true
 lytt-core.workspace = true
-rodio.workspace = true
+lytt-sync.workspace = true
+qrcode.workspace = true
 rust-embed = { version = "8.7", features = ["debug-embed"] }
+tokio.workspace = true
 
 [build-dependencies]
 embed-resource = "3"

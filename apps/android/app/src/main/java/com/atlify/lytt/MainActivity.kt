@@ -1,6 +1,8 @@
 package com.atlify.lytt
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -13,7 +15,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -30,6 +34,8 @@ class MainActivity : ComponentActivity() {
 
     private var resumed by mutableStateOf(true)
     private var hasPermission by mutableStateOf(false)
+    private var hasCameraPermission by mutableStateOf(false)
+    private var pendingScanAction: (() -> Unit)? = null
     private var tracks by mutableStateOf<List<Track>>(emptyList())
     private var playlists by mutableStateOf<List<PlaylistModel>>(emptyList())
     private var musicSort by mutableStateOf(SortOrder.RECENTLY_ADDED)
@@ -45,6 +51,15 @@ class MainActivity : ComponentActivity() {
     ) { granted ->
         hasPermission = granted
         if (granted) reloadAll()
+    }
+
+    private val cameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCameraPermission = granted
+        val action = pendingScanAction
+        pendingScanAction = null
+        if (granted) action?.invoke()
     }
 
     private fun readDarkOverride(intent: Intent?): Boolean? {
@@ -83,6 +98,10 @@ class MainActivity : ComponentActivity() {
             this,
             Manifest.permission.READ_EXTERNAL_STORAGE
         ) == PackageManager.PERMISSION_GRANTED
+        hasCameraPermission = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
 
         if (hasPermission) {
             reloadAll()
@@ -90,7 +109,15 @@ class MainActivity : ComponentActivity() {
             permissionLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
 
+        LyttSyncService.ensureRunning(this)
+
         setContent {
+            val syncState by LyttSyncService.syncStateFlow.collectAsState()
+            LaunchedEffect(syncState.filesVersion) {
+                if (syncState.filesVersion > 0L && hasPermission) {
+                    reloadAll()
+                }
+            }
             val isDark = intentDarkOverride ?: appearance.resolveDark(isSystemInDarkTheme())
             SideEffect {
                 @Suppress("DEPRECATION")
@@ -114,11 +141,35 @@ class MainActivity : ComponentActivity() {
                         bookSort = bookSort,
                         bookStatus = bookStatus,
                         appearance = appearance,
+                        syncState = syncState,
                         onAppearanceChange = { next ->
                             appearance = next
                             intentDarkOverride = null
                             AtlifyAppearancePrefs.save(this, next)
                         },
+                        onToggleDesktopSync = { enabled ->
+                            LyttSyncService.setSyncEnabled(this, enabled)
+                        },
+                        onToggleDirectOnly = { directOnly ->
+                            LyttSyncService.setDirectOnly(this, directOnly)
+                        },
+                        onRequestCameraForScan = { onGranted ->
+                            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                                hasCameraPermission = true
+                                onGranted()
+                            } else {
+                                pendingScanAction = onGranted
+                                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                            }
+                        },
+                        onBeginPairing = { LyttSyncService.beginPairing(180L) },
+                        onCancelPairing = { LyttSyncService.cancelPairing() },
+                        onScannedDesktopTicket = { ticket -> LyttSyncService.pairWithDesktop(ticket) },
+                        onCopyTicket = { ticket ->
+                            val cm = getSystemService(ClipboardManager::class.java)
+                            cm?.setPrimaryClip(ClipData.newPlainText("Lytt pairing ticket", ticket))
+                        },
+                        onRevokePeer = { id -> LyttSyncService.revokePeer(id) },
                         onRequestPermission = {
                             permissionLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
                         },

@@ -4,13 +4,12 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -377,12 +376,12 @@ impl AddDialog {
                                 cx.listener(move |this, _, _, cx| this.choose(link.clone(), cx)),
                             )
                             .child(
-                                Icon::new(match hit.kind {
-                                    HitKind::Podcast => IconName::AudioLines,
-                                    HitKind::Channel => IconName::Sparkles,
-                                    HitKind::Playlist => IconName::Music,
-                                    HitKind::Video => IconName::ArrowDownToLine,
-                                    HitKind::Song => IconName::Music,
+                                crate::icons::icon(match hit.kind {
+                                    HitKind::Podcast => crate::icons::LyttIcon::AudioLines,
+                                    HitKind::Channel => crate::icons::LyttIcon::Sparkles,
+                                    HitKind::Playlist => crate::icons::LyttIcon::Music,
+                                    HitKind::Video => crate::icons::LyttIcon::ArrowDownToLine,
+                                    HitKind::Song => crate::icons::LyttIcon::Music,
                                 })
                                 .size_4()
                                 .text_color(if is_chosen {
@@ -453,7 +452,11 @@ impl AddDialog {
                 .items_start()
                 .text_sm()
                 .text_color(theme.danger)
-                .child(Icon::new(IconName::CircleAlert).size_4().mt_0p5())
+                .child(
+                    crate::icons::icon(crate::icons::LyttIcon::CircleAlert)
+                        .size_4()
+                        .mt_0p5(),
+                )
                 .child(div().flex_1().child(reason.clone()))
                 .into_any_element(),
             State::Found(Resolved::Feed(feed)) => {
@@ -513,7 +516,7 @@ impl AddDialog {
                     .child(
                         card()
                             .child(
-                                Icon::new(IconName::Music)
+                                crate::icons::icon(crate::icons::LyttIcon::Music)
                                     .size_5()
                                     .text_color(theme.primary),
                             )

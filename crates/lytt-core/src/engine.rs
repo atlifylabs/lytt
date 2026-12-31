@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use async_channel::{Receiver, Sender};
 
-use crate::device::{self, Adb};
+use crate::device::{self, Adb, PeerTransport};
 use crate::feeds::{self, FetchedFeed};
 use crate::http::Http;
 use crate::media::looks_like_mp3;
@@ -113,6 +113,7 @@ struct Inner {
     store: Store,
     http: Http,
     tools: Tools,
+    peer_transport: Option<Arc<dyn PeerTransport>>,
     settings: RwLock<Settings>,
     events: Sender<Event>,
     queue: Mutex<Queue>,
@@ -321,6 +322,15 @@ impl Engine {
     /// Open the database and start the engine. With `background` set, the
     /// engine also watches for the phone and refreshes feeds on its own.
     pub fn start(paths: Paths, background: bool) -> Result<(Engine, Receiver<Event>)> {
+        Self::start_with_peer(paths, background, None)
+    }
+
+    /// Open the database and start the engine using an explicit peer transport (e.g. Iroh 1.7 P2P).
+    pub fn start_with_peer(
+        paths: Paths,
+        background: bool,
+        peer_transport: Option<Arc<dyn PeerTransport>>,
+    ) -> Result<(Engine, Receiver<Event>)> {
         let store = Store::open(&paths.db)?;
         store.reset_interrupted()?;
 
@@ -332,6 +342,7 @@ impl Engine {
         let (events, receiver) = async_channel::unbounded();
         let inner = Arc::new(Inner {
             tools: Tools::new(paths.tools_dir.clone()),
+            peer_transport,
             paths,
             store,
             http: Http::new(),
@@ -2380,6 +2391,9 @@ impl Inner {
     // ---- the phone ------------------------------------------------------
 
     fn adb(&self) -> Option<Adb> {
+        if let Some(peer) = &self.peer_transport {
+            return Some(Adb::from_peer(peer.clone()));
+        }
         self.tools.adb().map(Adb::new)
     }
 
@@ -2523,7 +2537,8 @@ impl Inner {
     /// the phone's Wi-Fi address on a thread of its own (an address that
     /// does not answer takes a while to give up on).
     fn reach_over_wifi(self: &Arc<Self>) {
-        if !self.settings().wifi
+        if self.peer_transport.is_some()
+            || !self.settings().wifi
             || !matches!(*lock(&self.device), DeviceStatus::Disconnected)
             || self.wifi_address().is_none()
         {

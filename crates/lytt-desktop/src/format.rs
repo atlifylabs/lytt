@@ -117,23 +117,24 @@ pub fn count(n: usize, one: &str, many: &str) -> String {
     }
 }
 
-/// One short line describing the phone.
+/// One short line describing the paired Kompakt over Iroh P2P.
 pub fn device_line(status: &DeviceStatus) -> String {
     match status {
         DeviceStatus::Connected(info) => {
-            let how = if info.over_wifi() {
-                "On Wi-Fi"
+            let how = if info.is_iroh_direct() {
+                "Iroh Direct P2P"
+            } else if info.is_iroh_relay() {
+                "Iroh Relayed"
             } else {
-                "Connected"
+                "Iroh Connected"
             };
             match info.free_bytes {
                 Some(free) => format!("{how}  ·  {} free", format_bytes(free)),
                 None => how.to_string(),
             }
         }
-        DeviceStatus::Unauthorized => "Tap Allow on the phone".to_string(),
-        DeviceStatus::Disconnected => "Not connected".to_string(),
-        DeviceStatus::NoAdb => "Phone link not set up".to_string(),
+        DeviceStatus::Unauthorized => "Pairing required".to_string(),
+        DeviceStatus::Disconnected | DeviceStatus::NoAdb => "Waiting for Kompakt".to_string(),
     }
 }
 
@@ -156,18 +157,6 @@ pub fn initial(title: &str) -> String {
 pub fn percent(done: u64, total: Option<u64>) -> Option<f32> {
     let total = total.filter(|t| *t > 0)?;
     Some((done as f32 / total as f32 * 100.0).clamp(0.0, 100.0))
-}
-
-/// Format playback position / duration as `MM:SS` or `H:MM:SS`.
-pub fn clock(secs: u32) -> String {
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
 }
 
 /// Tooltip text for clicking an episode to open it on its source site.
