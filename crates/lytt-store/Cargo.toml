@@ -1,0 +1,15 @@
+[package]
+name = "lytt-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+atlify-sync.workspace = true
+lytt-proto.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

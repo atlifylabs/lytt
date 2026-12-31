@@ -1,0 +1,46 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.kotlin.compose)
+}
+
+android {
+    namespace = "com.atlify.lytt"
+    compileSdk = 35
+    buildToolsVersion = "34.0.0"
+
+    defaultConfig {
+        applicationId = "com.atlify.lytt"
+        minSdk = 31
+        targetSdk = 31
+        versionCode = (project.findProperty("versionCode")?.toString()?.toIntOrNull()) ?: 1000
+        versionName = project.findProperty("versionName")?.toString() ?: "0.1.0"
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    buildFeatures { compose = true }
+    lint { disable += "ExpiredTargetSdkVersion" }
+}
+
+kotlin { compilerOptions { jvmTarget = JvmTarget.JVM_17 } }
+
+dependencies {
+    implementation(libs.atlify.core)
+    implementation(libs.atlify.runtime)
+    implementation(libs.atlify.scanner)
+    implementation(libs.atlify.eink.ui)
+    implementation(libs.kotlinx.coroutines.android)
+    testImplementation(libs.junit)
+}

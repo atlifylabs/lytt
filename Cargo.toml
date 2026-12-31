@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/lytt-proto",
+    "crates/lytt-store",
+    "crates/lytt-sync",
+    "crates/lytt-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/atlifylabs/lytt"
+
+[workspace.dependencies]
+anyhow = "1"
+atlify-gpui = { git = "https://github.com/atlifylabs/sdk", tag = "v0.1.0" }
+atlify-identity = { git = "https://github.com/atlifylabs/sdk", tag = "v0.1.0" }
+atlify-net = { git = "https://github.com/atlifylabs/sdk", tag = "v0.1.0" }
+atlify-sync = { git = "https://github.com/atlifylabs/sdk", tag = "v0.1.0" }
+atlify-updater = { git = "https://github.com/atlifylabs/sdk", tag = "v0.1.0" }
+blake3 = "1.8"
+gpui-kit = { version = "1.2.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+iroh = "1.7"
+postcard = { version = "1", features = ["use-std"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+tempfile = "3.19"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
+
+lytt-proto = { path = "crates/lytt-proto" }
+
+[profile.dev.package]
+gpui-component = { opt-level = 3 }
+gpui-base = { opt-level = 3 }
+gpui-kit = { opt-level = 3 }
+gpui-kit-assets = { opt-level = 3 }
+taffy = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+image = { opt-level = 3 }
+resvg = { opt-level = 3 }

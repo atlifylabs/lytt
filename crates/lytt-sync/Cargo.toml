@@ -1,0 +1,18 @@
+[package]
+name = "lytt-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+atlify-identity.workspace = true
+atlify-net.workspace = true
+blake3.workspace = true
+iroh.workspace = true
+lytt-proto.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

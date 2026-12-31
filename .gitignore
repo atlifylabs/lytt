@@ -1,0 +1,9 @@
+/target
+.env
+.env.local
+.DS_Store
+apps/android/.gradle/
+apps/android/.kotlin/
+apps/android/local.properties
+apps/android/release.keystore
+apps/android/**/build/

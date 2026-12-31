@@ -1,0 +1,15 @@
+[package]
+name = "lytt-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["self-update"]
+self-update = ["atlify-updater/self-update"]
+
+[dependencies]
+atlify-gpui.workspace = true
+atlify-updater.workspace = true
+gpui-kit.workspace = true
