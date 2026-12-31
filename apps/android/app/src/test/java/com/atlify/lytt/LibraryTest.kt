@@ -382,4 +382,28 @@ class LibraryTest {
             LibraryLogic.sortTracks(listOf(oldUploadDownloadedToday, newUploadDownloadedYesterday), SortOrder.RECENTLY_ADDED).map { it.title }
         )
     }
+
+    @Test
+    fun repairs_utf8_mojibake_from_android_mediastore_without_corrupting_valid_unicode() {
+        assertEquals(
+            "We\u2019re on the edge of the greatest discovery",
+            LibraryLogic.repairUtf8Mojibake("We\u00e2\u20ac\u2122re on the edge of the greatest discovery"),
+        )
+        assertEquals(
+            "We\u2019ve Lost the Reason These Books Were Made",
+            LibraryLogic.repairUtf8Mojibake("We\u00e2\u20ac\u2122ve Lost the Reason These Books Were Made"),
+        )
+        assertEquals(
+            "AI Layoffs \u2014 James",
+            LibraryLogic.repairUtf8Mojibake("AI Layoffs \u00e2\u20ac\u201d James"),
+        )
+        assertEquals(
+            "We\u2019re 21cm Away",
+            LibraryLogic.repairUtf8Mojibake("We\u2019re 21cm Away"),
+        )
+        assertEquals(
+            "Caf\u00e9 & R\u00e9sum\u00e9",
+            LibraryLogic.repairUtf8Mojibake("Caf\u00e9 & R\u00e9sum\u00e9"),
+        )
+    }
 }

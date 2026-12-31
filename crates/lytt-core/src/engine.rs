@@ -39,6 +39,8 @@ const MAX_DOWNLOADS: usize = 2;
 const REFRESH_WORKERS: usize = 4;
 const THUMBNAIL_WORKERS: usize = 4;
 const DEVICE_POLL: Duration = Duration::from_secs(3);
+/// How often to pull updated listened/in-progress playback state while the phone stays connected.
+const PLAYBACK_STATE_POLL: Duration = Duration::from_secs(10);
 /// How often to retry syncing while the phone is connected but not yet ready
 /// (for instance, still locked after a restart).
 const SYNC_RETRY: Duration = Duration::from_secs(5);
@@ -137,6 +139,8 @@ struct Inner {
     /// locked after a restart syncs as soon as it is unlocked.
     synced_serial: Mutex<Option<String>>,
     last_sync_attempt: Mutex<Option<Instant>>,
+    last_playback_poll: Mutex<Option<Instant>>,
+    last_playback_state_raw: Mutex<Option<String>>,
     logged_storage_unready: AtomicBool,
     /// Set while the phone restarts its side of adb, so the watcher does
     /// not report it as unplugged.
@@ -360,6 +364,8 @@ impl Engine {
             sync_running: AtomicBool::new(false),
             synced_serial: Mutex::new(None),
             last_sync_attempt: Mutex::new(None),
+            last_playback_poll: Mutex::new(None),
+            last_playback_state_raw: Mutex::new(None),
             logged_storage_unready: AtomicBool::new(false),
             device_restarting: AtomicBool::new(false),
             wifi_trying: AtomicBool::new(false),
@@ -377,6 +383,8 @@ impl Engine {
                 loop {
                     if watcher.poll_device_with(false) || watcher.needs_sync() {
                         watcher.start_sync();
+                    } else if watcher.needs_playback_poll() {
+                        watcher.poll_playback_states();
                     } else {
                         watcher.reach_over_wifi();
                     }
@@ -2582,6 +2590,41 @@ impl Inner {
         last.is_none_or(|at| at.elapsed() >= SYNC_RETRY)
     }
 
+    /// True while a synced phone stays connected and it is time to refresh
+    /// listened / in-progress playback state from `.kompakt-music-state.json`.
+    fn needs_playback_poll(&self) -> bool {
+        if self.sync_running.load(Ordering::SeqCst) || self.transfer_running.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        let connected_serial = match &*lock(&self.device) {
+            DeviceStatus::Connected(info) => info.serial.clone(),
+            _ => return false,
+        };
+        if lock(&self.synced_serial).as_deref() != Some(connected_serial.as_str()) {
+            return false;
+        }
+        let last = *lock(&self.last_playback_poll);
+        last.is_none_or(|at| at.elapsed() >= PLAYBACK_STATE_POLL)
+    }
+
+    /// Pulls updated playback progress & listened flags from the connected phone without
+    /// interrupting transfers or running a full filesystem reconcile.
+    fn poll_playback_states(&self) {
+        *lock(&self.last_playback_poll) = Some(Instant::now());
+        let Ok((adb, info)) = self.connected() else {
+            return;
+        };
+        let Ok(_device) = self.device_work.try_lock() else {
+            return;
+        };
+        if self.sync_playback_states_from_device(&adb, &info) {
+            self.emit(Event::EpisodesChanged);
+            self.emit(Event::FeedsChanged);
+            self.emit(Event::PlaylistsChanged);
+        }
+    }
+
     /// Sync with the phone on a thread of its own.
     fn start_sync(self: &Arc<Self>) {
         let inner = self.clone();
@@ -3387,7 +3430,8 @@ impl Inner {
     }
 
     /// Read listened flags and playback positions mirrored by Kompakt Music.
-    fn sync_playback_states_from_device(&self, adb: &Adb, info: &DeviceInfo) {
+    /// Returns `true` if the snapshot changed and was newly applied.
+    fn sync_playback_states_from_device(&self, adb: &Adb, info: &DeviceInfo) -> bool {
         #[derive(serde::Deserialize)]
         struct Entry {
             #[serde(default)]
@@ -3396,11 +3440,14 @@ impl Inner {
             position_ms: u64,
         }
         let Some(raw) = adb.read_text(&info.serial, PLAYBACK_STATE_REMOTE) else {
-            return;
+            return false;
         };
+        if lock(&self.last_playback_state_raw).as_deref() == Some(raw.as_str()) {
+            return false;
+        }
         let Ok(parsed) = serde_json::from_str::<HashMap<String, Entry>>(&raw) else {
             log::warn!("could not parse {PLAYBACK_STATE_REMOTE}");
-            return;
+            return false;
         };
         let states: HashMap<String, (bool, u32)> = parsed
             .into_iter()
@@ -3408,7 +3455,11 @@ impl Inner {
             .collect();
         if let Err(err) = self.store.apply_playback_states(&states) {
             log::warn!("applying playback states: {err:#}");
+            return false;
         }
+        *lock(&self.last_playback_state_raw) = Some(raw);
+        *lock(&self.last_playback_poll) = Some(Instant::now());
+        true
     }
 
     /// Push publication/upload timestamps for on-device episodes to

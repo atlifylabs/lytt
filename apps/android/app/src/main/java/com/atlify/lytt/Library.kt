@@ -6,6 +6,10 @@ import android.media.MediaScannerConnection
 import android.os.Environment
 import android.provider.MediaStore
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -736,6 +740,37 @@ object LibraryLogic {
         }
     }
 
+    /**
+     * Repairs common UTF-8-as-Windows-1252 mojibake returned by Android's MediaScanner for
+     * certain ID3v2.4 UTF-8 frames (e.g. "Weâ€™re" -> "We’re", "AI â€” James" -> "AI — James").
+     * Only replaces when the entire string cleanly encodes in Windows-1252 and decodes as
+     * strictly valid UTF-8 with fewer code points, leaving valid Unicode strings untouched.
+     */
+    fun repairUtf8Mojibake(text: String): String {
+        if (text.isEmpty() || text.all { it.code < 0x80 }) return text
+        if (!text.contains('â') && !text.contains('Ã') && !text.contains('Â')) return text
+        val cp1252 = Charset.forName("windows-1252")
+        val encoder = cp1252.newEncoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        val encoded = try {
+            encoder.encode(java.nio.CharBuffer.wrap(text))
+        } catch (_: Exception) {
+            return text
+        }
+        val bytes = ByteArray(encoded.remaining())
+        encoded.get(bytes)
+        val decoder = StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        val decoded = try {
+            decoder.decode(ByteBuffer.wrap(bytes)).toString()
+        } catch (_: Exception) {
+            return text
+        }
+        return if (decoded.length < text.length && !decoded.contains('\uFFFD')) decoded else text
+    }
+
     /** Formats a UTC publication/upload date ("Nov 28" for current year, "Nov 28, 2025" otherwise, or "2021" if year-only). */
     fun formatUploadDate(
         epochSec: Long,
@@ -804,12 +839,18 @@ class MediaLibrary(
                 val file = File(path)
                 if (path.isBlank() || !file.exists()) continue
                 val state = states[path]
-                val rawTitle = cursor.getString(titleIdx)?.takeIf { it.isNotBlank() }
-                    ?: file.nameWithoutExtension
-                val rawArtist = cursor.getString(artistIdx)
-                    ?.takeIf { it.isNotBlank() && it != "<unknown>" }
-                    ?: "Unknown artist"
-                val album = cursor.getString(albumIdx)?.takeIf { it != "<unknown>" }.orEmpty()
+                val rawTitle = LibraryLogic.repairUtf8Mojibake(
+                    cursor.getString(titleIdx)?.takeIf { it.isNotBlank() }
+                        ?: file.nameWithoutExtension
+                )
+                val rawArtist = LibraryLogic.repairUtf8Mojibake(
+                    cursor.getString(artistIdx)
+                        ?.takeIf { it.isNotBlank() && it != "<unknown>" }
+                        ?: "Unknown artist"
+                )
+                val album = LibraryLogic.repairUtf8Mojibake(
+                    cursor.getString(albumIdx)?.takeIf { it != "<unknown>" }.orEmpty()
+                )
                 val duration = cursor.getLong(durIdx).coerceAtLeast(0L)
                 val dateAdded = cursor.getLong(dateIdx)
                 val isAudiobook = cursor.getInt(bookIdx) != 0 ||

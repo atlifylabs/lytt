@@ -87,6 +87,18 @@ impl PeerTransport for IrohPeerBridge {
     }
 
     fn read_text(&self, remote: &str) -> Option<String> {
+        if let Ok(rel) = Self::to_rel_path(remote)
+            && let Ok(Some(bytes)) = self.rt.block_on(self.node.rpc_get_file(rel))
+            && let Ok(text) = String::from_utf8(bytes)
+            && !text.trim().is_empty()
+        {
+            if remote.ends_with(".kompakt-music-state.json")
+                && let Ok(mut guard) = self.cached_state_json.lock()
+            {
+                *guard = Some(text.clone());
+            }
+            return Some(text);
+        }
         if remote.ends_with(".kompakt-music-state.json") {
             return self
                 .cached_state_json

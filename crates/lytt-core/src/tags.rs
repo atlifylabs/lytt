@@ -48,6 +48,8 @@ pub fn write(path: &Path, info: &TagInfo<'_>) -> Result<()> {
     if file.primary_tag().is_none() {
         file.insert_tag(Tag::new(tag_type));
     }
+    // Remove any legacy ID3v1 (Latin-1) tag so Android's MediaScanner prefers UTF-8 ID3v2.4 frames.
+    let _ = lofty::tag::TagType::Id3v1.remove_from_path(path, WriteOptions::default());
     let tag = file
         .primary_tag_mut()
         .expect("a primary tag was just ensured");

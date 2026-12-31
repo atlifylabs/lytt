@@ -884,6 +884,19 @@ impl LyttSyncNode {
             other => bail!("unexpected DeleteFile reply: {other:?}"),
         }
     }
+
+    /// Reads one file (e.g. `.kompakt-music-state.json`) from the paired peer over Iroh QUIC.
+    pub async fn rpc_get_file(&self, rel_path: &str) -> Result<Option<Vec<u8>>> {
+        let req = WireRequest::GetFile {
+            rel_path: rel_path.to_string(),
+        };
+        match self.send_rpc_with_retry(&req, METADATA_RPC_TIMEOUT).await? {
+            WireResponse::FileData { found: true, bytes } => Ok(Some(bytes)),
+            WireResponse::FileData { found: false, .. } => Ok(None),
+            WireResponse::Error(e) => bail!("{e}"),
+            other => bail!("unexpected GetFile reply: {other:?}"),
+        }
+    }
 }
 
 fn conn_is_direct(conn: &Connection) -> bool {
@@ -1621,6 +1634,12 @@ mod tests {
         assert_eq!(
             std::fs::read(phone_storage.path().join(recovery_rel)).unwrap(),
             b"recovered-audio-bytes"
+        );
+        // Verify rpc_get_file reads fresh bytes back over Iroh.
+        let fetched = desktop.rpc_get_file(recovery_rel).await.unwrap();
+        assert_eq!(
+            fetched.as_deref(),
+            Some(b"recovered-audio-bytes".as_slice())
         );
 
         desktop.stop().await;
