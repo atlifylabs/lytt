@@ -1,9 +1,9 @@
 //! Reading what a Spotify link points at.
 //!
-//! Spotify's audio is protected and Ferry never touches it. What Spotify
+//! Spotify's audio is protected and Lytt never touches it. What Spotify
 //! does share publicly, on the pages it offers for embedding in websites,
 //! is the *list*: which tracks a playlist or album contains, with artist and
-//! length. Ferry uses that list to look the same recordings up on YouTube
+//! length. Lytt uses that list to look the same recordings up on YouTube
 //! Music. A Spotify podcast is matched to its public feed by name instead.
 
 use anyhow::{Context, Result, bail};

@@ -48,11 +48,11 @@ const SYNC_RETRY: Duration = Duration::from_secs(5);
 const WIFI_RETRY: Duration = Duration::from_secs(20);
 /// Key under which the phone's Wi-Fi address is remembered.
 const WIFI_ADDRESS: &str = "wifi_address";
-/// Key under which Ferry remembers the `.m3u8` filenames it manages on the phone.
+/// Key under which Lytt remembers the `.m3u8` filenames it manages on the phone.
 const MANAGED_PLAYLISTS: &str = "managed_playlists";
 /// Playback progress and listened snapshot mirrored by Kompakt Music.
 const PLAYBACK_STATE_REMOTE: &str = "/storage/emulated/0/Music/.kompakt-music-state.json";
-/// Publication/upload dates pushed by Ferry so Kompakt Music shows real release dates
+/// Publication/upload dates pushed by Lytt so Kompakt Music shows real release dates
 /// even for previously synced audio files.
 const FERRY_METADATA_REMOTE: &str = "/storage/emulated/0/Music/.ferry-metadata.json";
 const AUTO_REFRESH: Duration = Duration::from_secs(30 * 60);
@@ -270,7 +270,7 @@ fn is_device_audio(tail: &str) -> bool {
     )
 }
 
-/// Whether a file name on the phone could have been written by Ferry for this
+/// Whether a file name on the phone could have been written by Lytt for this
 /// episode of a subscribed feed.
 fn episode_matches_file_name(kind: FeedKind, episode: &Episode, file: &str) -> bool {
     if kind.is_collection() {
@@ -1042,7 +1042,7 @@ impl Engine {
 
     // ---- blocking variants, for `lyttctl` and tests --------------------
 
-    /// Check the phone right now and, if it is there, bring Ferry's records
+    /// Check the phone right now and, if it is there, bring Lytt's records
     /// and the phone in line. The background watcher does this by itself.
     pub fn check_device(&self) -> DeviceStatus {
         self.inner.poll_device_with(true);
@@ -1112,7 +1112,7 @@ impl Inner {
     }
 
     /// Where downloads live until they have been sent: the user's library
-    /// if they keep copies, otherwise a folder of Ferry's own.
+    /// if they keep copies, otherwise a folder of Lytt's own.
     fn work_dir(&self, settings: &Settings) -> PathBuf {
         if settings.keep_local_copy {
             settings.library_dir.clone()
@@ -2632,7 +2632,7 @@ impl Inner {
         std::thread::spawn(move || inner.sync_device());
     }
 
-    /// Bring Ferry's records and the phone in line, then send what is
+    /// Bring Lytt's records and the phone in line, then send what is
     /// waiting. Runs each time the phone is plugged in:
     /// 1. carry out removals asked for while it was away;
     /// 2. forget files that were deleted on the phone, notice ones that are
@@ -2863,7 +2863,7 @@ impl Inner {
         self.adopt_from_device(&roots, &on_phone)
     }
 
-    /// Notice audio files on the phone that Ferry has no record of yet:
+    /// Notice audio files on the phone that Lytt has no record of yet:
     /// 1. match subscribed shows and playlists by file name;
     /// 2. match previously downloaded episodes whose title later changed
     ///    (for example on YouTube) by exact byte size within the same feed;
@@ -3375,8 +3375,8 @@ impl Inner {
         Ok(())
     }
 
-    /// Push Ferry's `.m3u8` playlists to `/storage/emulated/0/Music/Playlists/`
-    /// and remove any `.m3u8` files that Ferry previously created for deleted
+    /// Push Lytt's `.m3u8` playlists to `/storage/emulated/0/Music/Playlists/`
+    /// and remove any `.m3u8` files that Lytt previously created for deleted
     /// or renamed playlists. Playlists created independently on the phone are
     /// left untouched.
     fn sync_playlists_on_device(&self, adb: &Adb, info: &DeviceInfo) {
@@ -3416,7 +3416,7 @@ impl Inner {
             let _ = std::fs::remove_file(&local);
         }
 
-        // Remove stale `.m3u8` files that Ferry previously managed.
+        // Remove stale `.m3u8` files that Lytt previously managed.
         let current_set: HashSet<&str> = current.iter().map(String::as_str).collect();
         for old_name in &previous {
             if !current_set.contains(old_name.as_str()) {

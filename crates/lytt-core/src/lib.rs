@@ -1,4 +1,4 @@
-//! Ferry's engine: feeds, downloads, tools and device transfer. No GUI code.
+//! Lytt's engine: feeds, downloads, tools and device transfer. No GUI code.
 
 pub mod convert;
 pub mod device;

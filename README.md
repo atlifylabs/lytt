@@ -40,6 +40,10 @@ mbx run -p lytt-desktop
 (cd apps/android && gradle testReleaseUnitTest)
 ```
 
+## Testing with an isolated library
+
+Set `LYTT_DATA_DIR` to a temporary directory to keep experiments separate from your library. This disables automatic ADB discovery for the temporary profile. Set `LYTT_ADB` to a specific executable or `LYTT_REAL_PHONE=1` to enable discovery for that profile. Existing `FERRY_*` settings remain supported for older profiles. An invalid explicit ADB path leaves device transfer disabled.
+
 ## Technical Notes
 
 - **Cross-device continuity:** Pause a track or podcast at your desk and resume at the exact timestamp on your Kompakt or Android phone.

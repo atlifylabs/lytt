@@ -1,4 +1,4 @@
-//! Finding, installing and updating the helper programs Ferry drives:
+//! Finding, installing and updating the helper programs Lytt drives:
 //! yt-dlp, ffmpeg, a JavaScript runtime for yt-dlp, and adb.
 
 use std::fs::File;
@@ -118,18 +118,22 @@ impl Tools {
     }
 
     pub fn adb(&self) -> Option<PathBuf> {
-        // An explicit choice wins. The tests use this to stand in a pretend
-        // phone; it also helps if adb lives somewhere unusual.
-        if let Some(chosen) = std::env::var_os("FERRY_ADB").map(PathBuf::from)
-            && chosen.is_file()
-        {
-            return Some(chosen);
+        self.adb_with_env(|key| std::env::var_os(key))
+    }
+
+    fn adb_with_env(&self, get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+        // Explicit tools, including the test double, take priority over discovery.
+        if let Some(chosen) = get("LYTT_ADB").or_else(|| get("FERRY_ADB")) {
+            let path = PathBuf::from(chosen);
+            return path.is_file().then_some(path);
         }
-        // A throw-away profile must not reach the real phone by accident:
-        // with automatic sending, one test download would land on it.
-        if std::env::var_os("FERRY_DATA_DIR").is_some()
-            && std::env::var_os("FERRY_REAL_PHONE").is_none()
-        {
+        // Paths::discover accepts both profile names. Neither sandbox should
+        // auto-send a test download to a USB device without an explicit opt-in.
+        if get("LYTT_DATA_DIR").is_some() {
+            if get("LYTT_REAL_PHONE").as_deref() != Some(std::ffi::OsStr::new("1")) {
+                return None;
+            }
+        } else if get("FERRY_DATA_DIR").is_some() && get("FERRY_REAL_PHONE").is_none() {
             return None;
         }
         // Inside WSL, only the Windows adb can see USB devices.
@@ -376,6 +380,42 @@ fn extract_from_zip(zip_path: &Path, wanted: &[(&str, &Path)]) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn isolated_profiles_require_an_explicit_device() {
+        let exe = std::env::current_exe().unwrap();
+        let tools = Tools::new(std::env::temp_dir());
+        for prefix in ["LYTT", "FERRY"] {
+            let dir = format!("{prefix}_DATA_DIR");
+            let adb = format!("{prefix}_ADB");
+            assert!(
+                tools
+                    .adb_with_env(|key| (key == dir).then(|| "sandbox".into()))
+                    .is_none()
+            );
+            let selected = tools.adb_with_env(|key| {
+                if key == adb {
+                    Some(exe.as_os_str().to_owned())
+                } else {
+                    (key == dir).then(|| "sandbox".into())
+                }
+            });
+            assert_eq!(selected.as_ref(), Some(&exe));
+        }
+        let no_device = tools.adb_with_env(|key| match key {
+            "LYTT_DATA_DIR" => Some("sandbox".into()),
+            "LYTT_REAL_PHONE" => Some("0".into()),
+            "FERRY_REAL_PHONE" => Some("1".into()),
+            _ => None,
+        });
+        assert!(no_device.is_none());
+        let missing = tools.adb_with_env(|key| match key {
+            "LYTT_ADB" => Some(exe.join("missing").into()),
+            "FERRY_ADB" => Some(exe.as_os_str().to_owned()),
+            _ => None,
+        });
+        assert!(missing.is_none());
+    }
 
     #[test]
     fn extracts_wanted_entries_by_suffix() {

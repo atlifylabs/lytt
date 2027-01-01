@@ -169,7 +169,7 @@ pub struct Episode {
     pub remove_pending: bool,
     /// An outdated copy on the phone, replaced at the next send.
     pub stale_device_path: Option<String>,
-    /// Unix seconds when this episode was last downloaded by Ferry.
+    /// Unix seconds when this episode was last downloaded by Lytt.
     pub downloaded_at: Option<i64>,
     /// Marked listened in Kompakt Music on the phone.
     pub listened: bool,

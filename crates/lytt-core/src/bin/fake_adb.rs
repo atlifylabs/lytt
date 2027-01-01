@@ -1,9 +1,9 @@
 //! A pretend phone, for testing without a real one. It answers the handful
-//! of `adb` commands Ferry uses, against a folder on this computer.
+//! of `adb` commands Lytt uses, against a folder on this computer.
 //!
-//! Point Ferry at it with two environment variables:
+//! Point Lytt at it with two environment variables:
 //!
-//!   FERRY_ADB        path to this program
+//!   LYTT_ADB        path to this program
 //!   FAKE_PHONE_DIR   the folder that stands in for the phone
 //!
 //! The phone counts as plugged in while `$FAKE_PHONE_DIR/.connected` exists,
@@ -150,7 +150,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// Split a command line the way the phone's shell would, as far as Ferry's
+/// Split a command line the way the phone's shell would, as far as Lytt's
 /// commands need: words, and single-quoted strings with `'\''` for a quote.
 fn words(script: &str) -> Vec<String> {
     let mut words = Vec::new();
@@ -219,7 +219,7 @@ fn file_mtime(meta: &std::fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
-/// Carry out one of the shell commands Ferry sends. Returns success.
+/// Carry out one of the shell commands Lytt sends. Returns success.
 fn shell(script: &str, storage: &Path, locked: bool, local: &dyn Fn(&str) -> PathBuf) -> bool {
     let words = words(script);
     // Redirections are the shell's business, not the command's.

@@ -25,7 +25,7 @@ data class TrackState(
  * title/artist edits, and cached embedded publication dates per canonical audio file path.
  *
  * Mirrors a lightweight JSON snapshot to `/storage/emulated/0/Music/.kompakt-music-state.json`
- * so desktop tools like Ferry can display listened / in-progress status.
+ * so desktop tools like Lytt can display listened / in-progress status.
  */
 class TrackStateStore(context: Context) :
     SQLiteOpenHelper(context.applicationContext, "track_state.db", null, 2) {

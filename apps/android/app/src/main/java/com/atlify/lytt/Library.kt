@@ -862,7 +862,7 @@ class MediaLibrary(
                     )
                 val folder = file.parentFile?.name ?: "Storage"
 
-                // Resolve true upload/release date (embedded tag -> Ferry metadata -> filename YYYY-MM-DD prefix).
+                // Resolve true upload/release date (embedded tag -> Lytt metadata -> filename YYYY-MM-DD prefix).
                 // Never fall back to dateAdded (download time).
                 val mtime = file.lastModified()
                 val embedded = if (state != null && state.fileMtimeMs == mtime && mtime > 0L) {

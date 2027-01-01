@@ -167,7 +167,7 @@ impl World {
             .join(relative)
     }
 
-    /// Audio files Ferry is holding on this computer.
+    /// Audio files Lytt is holding on this computer.
     fn held_here(&self) -> Vec<PathBuf> {
         fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -211,7 +211,7 @@ fn audio_goes_straight_to_the_phone_and_stays_in_step_with_it() {
     let fake_adb = Path::new(env!("CARGO_BIN_EXE_fake-adb"));
     // SAFETY: set before any other thread exists in this test process.
     unsafe {
-        std::env::set_var("FERRY_ADB", fake_adb);
+        std::env::set_var("LYTT_ADB", fake_adb);
         std::env::set_var("FAKE_PHONE_DIR", &phone);
     }
 
@@ -586,7 +586,7 @@ fn audio_goes_straight_to_the_phone_and_stays_in_step_with_it() {
     let copy = library.join(SHOW).join("2026-11-01 Second.mp3");
     let by_hand = world.phone_file(&format!("{SHOW}/Second.mp3"));
     std::fs::copy(&copy, &by_hand).unwrap();
-    // Something Ferry did not create is left untouched on disk AND listed.
+    // Something Lytt did not create is left untouched on disk AND listed.
     std::fs::copy(
         &copy,
         world.phone_file(&format!("{SHOW}/Something else.mp3")),
@@ -634,7 +634,7 @@ fn audio_goes_straight_to_the_phone_and_stays_in_step_with_it() {
     assert!(!singles_dir.join("Bazzi - Mine.mp3").exists());
 
     // ---- a renamed file on the phone matches by exact byte size ---------
-    // Simulate an episode Ferry downloaded previously whose title later
+    // Simulate an episode Lytt downloaded previously whose title later
     // changed on YouTube, leaving a differently named file of the exact
     // same byte size on the phone.
     let mut settings = engine.settings();
@@ -642,7 +642,7 @@ fn audio_goes_straight_to_the_phone_and_stays_in_step_with_it() {
     engine.update_settings(settings);
     world.settle();
     world.unplug();
-    // Remove `second` from phone, re-sync so Ferry forgets it, then drop a
+    // Remove `second` from phone, re-sync so Lytt forgets it, then drop a
     // differently named copy with the exact downloaded size back on the phone.
     let renamed_copy = world.phone_file(&format!("{SHOW}/Old YouTube Title.mp3"));
     std::fs::remove_file(world.phone_file(&format!("{SHOW}/Second.mp3"))).unwrap();
@@ -752,10 +752,10 @@ fn audio_goes_straight_to_the_phone_and_stays_in_step_with_it() {
     world.settle();
     assert!(
         world.episode(second).listened,
-        "listened flag from Kompakt Music should sync into Ferry"
+        "listened flag from Kompakt Music should sync into Lytt"
     );
 
-    // Ferry also pushes .ferry-metadata.json with publication dates for on-device items.
+    // Lytt also pushes .ferry-metadata.json with publication dates for on-device items.
     let meta_file = world
         .phone
         .join("storage/emulated/0/Music/.ferry-metadata.json");

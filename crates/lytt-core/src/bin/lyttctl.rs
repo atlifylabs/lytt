@@ -1,7 +1,7 @@
-//! Drive Ferry's engine from the command line. Meant for testing without
+//! Drive Lytt's engine from the command line. Meant for testing without
 //! the window: every command does one thing and prints what happened.
 //!
-//! Set `FERRY_DATA_DIR` to keep experiments away from the real library.
+//! Set `LYTT_DATA_DIR` to keep experiments away from the real library.
 
 use std::time::Duration;
 

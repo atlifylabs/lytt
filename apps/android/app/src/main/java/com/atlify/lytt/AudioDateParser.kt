@@ -17,7 +17,7 @@ data class ParsedDate(
  * - ID3v2.3 / ID3v2.4 (MP3): `TDRL`, `TDRC`, `TYER` + `TDAT`
  * - MP4 / M4A / M4B: `moov/udta/meta/ilst/©day`
  *
- * Also reads Ferry's optional `/storage/emulated/0/Music/.ferry-metadata.json` sidecar so
+ * Also reads Lytt's optional `/storage/emulated/0/Music/.ferry-metadata.json` sidecar so
  * previously synced episodes display their real upload dates without re-downloading.
  */
 object AudioDateParser {
