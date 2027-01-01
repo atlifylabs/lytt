@@ -51,7 +51,8 @@ impl Lytt {
                     .gap_2()
                     .items_center()
                     .child(
-                        crate::icons::icon(crate::icons::LyttIcon::Headphones)
+                        gpui_kit::component::Icon::empty()
+                            .data(include_bytes!("../assets/lytt.svg"))
                             .size_4()
                             .text_color(theme.foreground),
                     )

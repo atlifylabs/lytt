@@ -436,6 +436,11 @@ impl Lytt {
                     self.select(Selection::Feed(feed.id), cx);
                 }
             }
+            "playlist" => {
+                if let Some(playlist) = self.playlists.first() {
+                    self.select(Selection::Playlist(playlist.id), cx);
+                }
+            }
             "add" => self.open_add(window, cx),
             other => {
                 if let Some(link) = other.strip_prefix("add=") {

@@ -1,10 +1,18 @@
-# Lytt
+# <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/atlifylabs/standards/main/assets/logos/lytt-dark.svg"><img src="https://raw.githubusercontent.com/atlifylabs/standards/main/assets/logos/lytt-light.svg" width="40" height="40" align="center" alt=""></picture> Lytt
 
 > **Listen** (*lytt*) · Cross-device offline-first music and podcast player for native desktops, E-Ink phones, and Android with synced queues, playlists, and playback handoff over Iroh 1.7.
 
 [atlify.com/lytt](https://atlify.com/lytt) · [Releases](https://github.com/atlifylabs/lytt/releases/latest) · [Relay Status](https://atlify.com/status) · `Apache-2.0`
 
 ---
+
+## Install
+
+For Linux x86_64 and Apple Silicon. [Review the installer](https://www.atlify.com/lytt.sh) or [download a release](https://github.com/atlifylabs/lytt/releases/latest).
+
+```bash
+curl -fsSL https://www.atlify.com/lytt.sh | bash
+```
 
 ## Architecture
 
