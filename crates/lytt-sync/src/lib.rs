@@ -158,26 +158,37 @@ pub async fn bind_lytt_endpoint(
 
 async fn bind_lytt_endpoint_with_mode(key: iroh::SecretKey, mode: RelayMode) -> Result<Endpoint> {
     let fixed_addr: std::net::SocketAddr = ([0, 0, 0, 0], DEFAULT_LYTT_LAN_PORT).into();
-    let fixed_builder = Endpoint::builder(iroh::endpoint::presets::N0)
+    let builder = || {
+        // Disabling relays alone still leaves N0's public address publisher active.
+        if matches!(mode, RelayMode::Disabled) {
+            Endpoint::builder(iroh::endpoint::presets::Minimal)
+        } else {
+            Endpoint::builder(iroh::endpoint::presets::N0)
+        }
         .secret_key(key.clone())
         .relay_mode(mode.clone())
         .alpns(vec![SYNC_ALPN.to_vec()])
         .address_lookup(MdnsAddressLookup::builder())
-        .clear_ip_transports()
-        .bind_addr(fixed_addr);
+    };
+    let fixed_builder = builder().clear_ip_transports().bind_addr(fixed_addr);
     if let Ok(builder) = fixed_builder
         && let Ok(ep) = builder.bind().await
     {
         return Ok(ep);
     }
-    Endpoint::builder(iroh::endpoint::presets::N0)
-        .secret_key(key)
-        .relay_mode(mode)
-        .alpns(vec![SYNC_ALPN.to_vec()])
-        .address_lookup(MdnsAddressLookup::builder())
+    builder()
         .bind()
         .await
         .context("failed to bind Iroh endpoint")
+}
+
+fn dial_target(mut addr: EndpointAddr, direct_only: bool) -> EndpointAddr {
+    if direct_only {
+        // Drop stale relay hints from stored addresses and remote pairing tickets.
+        // An empty address set allows local mDNS to discover the peer.
+        addr.addrs.retain(|a| matches!(a, TransportAddr::Ip(_)));
+    }
+    addr
 }
 
 struct LivePeer {
@@ -670,6 +681,7 @@ impl LyttSyncNode {
             }
             EndpointAddr::from_parts(peer_id, addrs)
         };
+        let target = dial_target(target, *self.inner.direct_only.lock().unwrap());
         let conn = tokio::time::timeout(
             Duration::from_secs(15),
             ep.connect(target.clone(), SYNC_ALPN),
@@ -914,7 +926,9 @@ async fn dial_paired_peer(
         .unwrap()
         .get(&peer.endpoint_id)
         .cloned();
+    let direct_only = *inner.direct_only.lock().unwrap();
     if let Some(hint) = hint {
+        let hint = dial_target(hint, direct_only);
         let conn = tokio::time::timeout(Duration::from_secs(12), ep.connect(hint, SYNC_ALPN))
             .await
             .context("peer dial timed out")??;
@@ -930,13 +944,12 @@ async fn dial_paired_peer(
         .endpoint_id
         .parse()
         .map_err(|e| anyhow!("invalid paired endpoint id: {e}"))?;
-    let direct_only = *inner.direct_only.lock().unwrap();
     if !direct_only {
         let _ = tokio::time::timeout(Duration::from_secs(3), ep.online()).await;
     }
 
-    // Attempt 1: bare EndpointId so Iroh 1.7 runs Pkarr/DNS + mDNS address lookup (passing any
-    // non-empty TransportAddr list causes Iroh 1.7 to skip AddressLookup!).
+    // Attempt 1: bare EndpointId uses configured discovery (only mDNS in direct mode). Passing any
+    // non-empty TransportAddr list causes Iroh 1.7 to skip AddressLookup.
     let first_attempt = tokio::time::timeout(
         Duration::from_secs(12),
         ep.connect(EndpointAddr::new(peer_id), SYNC_ALPN),
@@ -946,8 +959,8 @@ async fn dial_paired_peer(
         Ok(Ok(conn)) => conn,
         other => {
             let last_err = match other {
-                Ok(Err(e)) => anyhow!("pkarr dial failed: {e:#}"),
-                Err(_) => anyhow!("pkarr dial timed out"),
+                Ok(Err(e)) => anyhow!("discovery dial failed: {e:#}"),
+                Err(_) => anyhow!("discovery dial timed out"),
                 Ok(Ok(_)) => unreachable!(),
             };
             // Attempt 2: try cached direct LAN addresses (works even in direct-only mode when
@@ -1456,6 +1469,29 @@ async fn read_frame(recv: &mut RecvStream) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use lytt_proto::AudioKind;
+
+    #[tokio::test]
+    async fn direct_only_keeps_only_lan_discovery() {
+        let key = iroh::SecretKey::generate();
+        let endpoint = bind_lytt_endpoint_with_mode(key, RelayMode::Disabled)
+            .await
+            .unwrap();
+        assert_eq!(endpoint.address_lookup().unwrap().len(), 1);
+        assert!(endpoint.addr().relay_urls().next().is_none());
+        endpoint.close().await;
+    }
+
+    #[test]
+    fn direct_only_ignores_relay_hints() {
+        let id = iroh::SecretKey::generate().public();
+        let relay = TransportAddr::Relay("https://example.invalid".parse().unwrap());
+        let ip = TransportAddr::Ip(([127, 0, 0, 1], 9000).into());
+        let addr = EndpointAddr::from_parts(id, [relay.clone(), ip.clone()]);
+        assert_eq!(dial_target(addr.clone(), false), addr);
+        assert_eq!(dial_target(addr, true), EndpointAddr::from_parts(id, [ip]));
+        let relay_only = EndpointAddr::from_parts(id, [relay]);
+        assert_eq!(dial_target(relay_only, true), EndpointAddr::new(id));
+    }
 
     #[test]
     fn pairing_ticket_roundtrips_for_lytt() {

@@ -16,6 +16,13 @@
 | `crates/lytt-desktop` | Rust + `gpui-kit` + `atlify-updater` | Native GPUI desktop listening player with transport bar and synced queue drawer |
 | `apps/android` | Kotlin 2.2 + Compose + `com.atlify:eink-ui` | Standalone E-Ink and Android audio player (`com.atlify.lytt`) |
 
+## Direct-only sync
+
+In direct-only mode, Lytt uses local mDNS and cached direct addresses to reach paired
+devices. It disables Iroh relays and public address publishing and lookup, including
+relay hints from pairing tickets. This setting applies to device sync. Feed refreshes,
+media downloads and update checks have their own network requests.
+
 ## Quickstart
 
 For Android, check out [atlifylabs/android](https://github.com/atlifylabs/android) alongside `lytt` locally and in CI. Use JDK 17, Android platform 35, build tools 34.0.0 and `boltffi_cli` 0.32.1.
