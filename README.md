@@ -1,6 +1,6 @@
-# <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/atlifylabs/standards/main/assets/logos/lytt-dark.svg"><img src="https://raw.githubusercontent.com/atlifylabs/standards/main/assets/logos/lytt-light.svg" width="40" height="40" align="center" alt=""></picture> Lytt
+# <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/atlifylabs/standards/main/assets/logos/lytt-dark.svg"><img src="https://raw.githubusercontent.com/atlifylabs/standards/main/assets/logos/lytt-light.svg" width="40" height="40" align="center" alt=""></picture> Lytt (Listen)
 
-> **Listen** (*lytt*) · Cross-device offline-first music and podcast player for native desktops, E-Ink phones, and Android with synced queues, playlists, and playback handoff over Iroh 1.7.
+> Cross-device offline-first music and podcast player for native desktops, E-Ink phones, and Android with synced queues, playlists, and playback handoff over Iroh 1.7.
 
 [atlify.com/lytt](https://atlify.com/lytt) · [Releases](https://github.com/atlifylabs/lytt/releases/latest) · [Relay Status](https://atlify.com/status) · `Apache-2.0`
 
