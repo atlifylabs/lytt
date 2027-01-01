@@ -13,10 +13,12 @@
 | `crates/lytt-proto` | Rust + Postcard | `/atlify/lytt/sync/1` wire protocol (tracks, playlists, Up-Next queue, playback handoff, BLAKE3 blob refs) |
 | `crates/lytt-store` | Rust + `atlify-sync` + SQLite | Local catalog, synced playlists, Up-Next queue, and LWW cross-device playback handoff |
 | `crates/lytt-sync` | Rust + `atlify-net` + `atlify-identity` | Peer-to-peer catalog diff, `atlify1_` QR pairing, and encrypted QUIC sync |
-| `crates/lytt-desktop` | Rust + `atlify-gpui` + `atlify-updater` | Native GPUI desktop listening player with transport bar and synced queue drawer |
+| `crates/lytt-desktop` | Rust + `gpui-kit` + `atlify-updater` | Native GPUI desktop listening player with transport bar and synced queue drawer |
 | `apps/android` | Kotlin 2.2 + Compose + `com.atlify:eink-ui` | Standalone E-Ink and Android audio player (`com.atlify.lytt`) |
 
 ## Quickstart
+
+For Android, check out [atlifylabs/android](https://github.com/atlifylabs/android) alongside `lytt` locally and in CI. Use JDK 17, Android platform 35, build tools 34.0.0 and `boltffi_cli` 0.32.1.
 
 ```bash
 # Rust workspace tests and lint
@@ -26,14 +28,17 @@ mbx clippy --workspace --all-targets -- -D warnings
 # Run desktop player
 mbx run -p lytt-desktop
 
-# Android unit tests (auto-links sibling ../android composite build when CI is unset)
+# Generate Kotlin bindings before Gradle runs in a clean checkout
+(cd crates/lytt-ffi && boltffi generate kotlin)
 (cd apps/android && gradle testReleaseUnitTest)
 ```
 
 ## Technical Notes
 
 - **Cross-device continuity:** Pause a track or podcast at your desk and resume at the exact timestamp on your Kompakt or Android phone.
-- **Optional home node:** Pair with [Heim](https://github.com/atlifylabs/heim) so audio blobs and queue updates replicate even while your laptop sleeps.
+- **Device builds** require the Android Rust targets and NDK 27.1.12297006. Run `boltffi pack android --release` from `crates/lytt-ffi` to include native libraries before assembling an APK.
+- **Sync scope** covers paired Lytt peers. [Heim](https://github.com/atlifylabs/heim) uses a separate replica protocol and cannot currently serve the Lytt queue or audio library.
+- **Downloads** are on GitHub Releases with `SHA256SUMS.txt`. Version 0.1.0 has no signed self-update manifest.
 - **Local SDK linking:** Run `../standards/scripts/link-local.sh on` to develop against a sibling `../sdk` checkout (`off` before committing).
 
 ## License
