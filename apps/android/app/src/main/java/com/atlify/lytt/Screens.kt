@@ -2260,7 +2260,7 @@ private fun SettingsScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 TextMMD("Lytt", style = MaterialTheme.typography.bodyMedium)
-                TextMMD("v0.1.0", style = MaterialTheme.typography.bodySmall)
+                TextMMD("v" + BuildConfig.VERSION_NAME, style = MaterialTheme.typography.bodySmall)
             }
         }
     }

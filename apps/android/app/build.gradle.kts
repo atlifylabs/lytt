@@ -17,8 +17,8 @@ android {
         applicationId = "com.atlify.lytt"
         minSdk = 31
         targetSdk = 31
-        versionCode = (project.findProperty("versionCode")?.toString()?.toIntOrNull()) ?: 1000
-        versionName = project.findProperty("versionName")?.toString() ?: "0.1.0"
+        versionCode = providers.gradleProperty("versionCode").get().toInt()
+        versionName = providers.gradleProperty("versionName").get()
         ndk {
             abiFilters += if (project.hasProperty("emulator")) listOf("arm64-v8a", "x86_64") else listOf("arm64-v8a")
         }
@@ -66,7 +66,10 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     lint { disable += "ExpiredTargetSdkVersion" }
 }
 
