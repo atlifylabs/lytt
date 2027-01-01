@@ -5134,7 +5134,7 @@ dependencies = [
 
 [[package]]
 name = "lytt-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5154,7 +5154,7 @@ dependencies = [
 
 [[package]]
 name = "lytt-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5174,7 +5174,7 @@ dependencies = [
 
 [[package]]
 name = "lytt-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "boltffi",
@@ -5186,7 +5186,7 @@ dependencies = [
 
 [[package]]
 name = "lytt-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "postcard",
  "serde",
@@ -5195,7 +5195,7 @@ dependencies = [
 
 [[package]]
 name = "lytt-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "atlify-sync",
  "lytt-proto",
@@ -5207,7 +5207,7 @@ dependencies = [
 
 [[package]]
 name = "lytt-sync"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "atlify-identity",

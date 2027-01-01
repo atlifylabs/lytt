@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish or attach artifacts to (e.g. v0.1.0)'
+        description: 'Existing release tag to build (e.g. v0.2.0)'
         required: true
       platforms:
         description: 'Which platforms to build (all, macos, desktop, android)'
@@ -93,6 +93,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: atlifylabs/android
+          ref: b46028f6c5dcaa1816e9c093c593b10827da77fb
           persist-credentials: false
           path: android
 
@@ -144,6 +145,7 @@ jobs:
             echo "ERROR: LYTT_KEYSTORE_* secrets are required for release APKs." >&2
             exit 1
           fi
+          export CFLAGS="-ffile-prefix-map=$HOME=/build -ffile-prefix-map=$GITHUB_WORKSPACE=/build"
           (export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$(pwd)=/build"; cd crates/lytt-ffi && boltffi pack android --release)
           printf '%s' "$LYTT_KEYSTORE_B64" | base64 -d > apps/android/release.keystore
           cat > apps/android/keystore.properties <<EOF
@@ -225,6 +227,7 @@ jobs:
           VER: ${{ needs.meta.outputs.ver }}
         run: |
           set -euo pipefail
+          export CFLAGS="-ffile-prefix-map=$HOME=/build -ffile-prefix-map=$GITHUB_WORKSPACE=/build"
           RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=${{ github.workspace }}=/build" \
             cargo build --release --locked --target aarch64-apple-darwin -p lytt-desktop
           mkdir -p "dist/Lytt.app/Contents/MacOS" "dist/Lytt.app/Contents/Resources"
@@ -309,6 +312,7 @@ jobs:
           VER: ${{ needs.meta.outputs.ver }}
         run: |
           set -euo pipefail
+          export CFLAGS="-ffile-prefix-map=$HOME=/build -ffile-prefix-map=$GITHUB_WORKSPACE=/build"
           RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=${{ github.workspace }}=/build" \
             cargo build --release --locked -p lytt-desktop
           mkdir -p "dist/lytt-${VER}-linux-x86_64"
@@ -323,8 +327,8 @@ jobs:
           name: lytt-linux
           path: dist/lytt-*-linux-x86_64.tar.gz
 
-  publish:
-    name: Sign and publish Lytt
+  bundle:
+    name: Sign and stage Lytt
     needs: [meta, android, windows, macos, linux]
     if: >-
       needs.meta.result == 'success' && !cancelled() &&
@@ -333,7 +337,7 @@ jobs:
        needs.macos.result == 'success' || needs.linux.result == 'success')
     runs-on: ubuntu-24.04
     permissions:
-      contents: write
+      contents: read
     env:
       TAG: ${{ needs.meta.outputs.tag }}
       REPO: ${{ github.repository }}
@@ -358,6 +362,7 @@ jobs:
           cargo install gpui-updater-release --version '=0.5.4' --features cli --locked
       - uses: actions/download-artifact@v4
         with:
+          pattern: lytt-*
           path: release-assets
           merge-multiple: true
       - name: Fetch prior checksums and binaries for a partial rebuild
@@ -371,18 +376,14 @@ jobs:
         env:
           MINISIGN_KEY: ${{ secrets.LYTT_MINISIGN_KEY }}
         run: standards/scripts/sign-desktop.sh lytt "$TAG" release/minisign.pub release-assets prior
-      - name: Publish verified artifacts
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* -R "$REPO" --clobber
-          else
-            flags=()
-            if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
-            notes=(--generate-notes)
-            gh release create "$TAG" release-assets/* -R "$REPO" --verify-tag \
-              --title "Lytt ${TAG#v}" "${notes[@]}" "${flags[@]}" --draft
-            gh release edit "$TAG" -R "$REPO" --draft=false
-          fi
+
+      # Publish the reviewed bundle from the maintainer account. Actions has no release write access.
+      - name: Stage files for maintainer publication
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: release-assets/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
