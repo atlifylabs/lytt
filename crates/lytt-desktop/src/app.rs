@@ -144,6 +144,7 @@ pub struct Lytt {
     pub(crate) sync_node: LyttSyncNode,
     pub(crate) sync_rt: Arc<tokio::runtime::Runtime>,
     pub(crate) data_dir: PathBuf,
+    pub(crate) updater: Entity<atlify_updater::Updater>,
     pub(crate) sync_status: SyncStatus,
     pub(crate) paired_peers: Vec<PairedPeer>,
     pub(crate) pairing_qr_path: Option<PathBuf>,
@@ -168,7 +169,9 @@ impl Lytt {
         cx: &mut Context<Self>,
     ) -> Self {
         let add = cx.new(|cx| AddDialog::new(engine.clone(), window, cx));
+        let updater = atlify_updater::build_updater(&crate::update_config(), data_dir.clone(), cx);
         let subscriptions = vec![
+            cx.observe(&updater, |_, _, cx| cx.notify()),
             // A one-off download was queued: show where it went.
             cx.subscribe(&add, |this: &mut Self, _, _: &DownloadQueued, cx| {
                 this.select(Selection::Phone, cx);
@@ -263,6 +266,7 @@ impl Lytt {
             sync_node,
             sync_rt,
             data_dir,
+            updater,
             sync_status,
             paired_peers,
             pairing_qr_path: None,

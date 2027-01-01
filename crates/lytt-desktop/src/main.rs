@@ -26,9 +26,8 @@ use crate::app::Lytt;
 use crate::iroh_peer::IrohPeerBridge;
 
 pub const APP_ID: &str = "com.atlify.lytt";
-pub const MINISIGN_PUBLIC_KEY: &str = "";
+pub const MINISIGN_PUBLIC_KEY: &str = include_str!("../../../release/minisign.pub").trim_ascii();
 
-#[allow(dead_code)]
 pub fn update_config() -> AppUpdateConfig {
     AppUpdateConfig::for_atlify_app(
         "lytt",
@@ -174,5 +173,7 @@ mod tests {
             "https://releases.atlify.com/lytt/latest.json"
         );
         assert_eq!(cfg.app_id, "com.atlify.lytt");
+        assert_eq!(cfg.minisign_public_key.len(), 56);
+        assert!(cfg.minisign_public_key.starts_with("RW"));
     }
 }

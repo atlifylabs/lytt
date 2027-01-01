@@ -38,7 +38,7 @@ mbx run -p lytt-desktop
 - **Cross-device continuity:** Pause a track or podcast at your desk and resume at the exact timestamp on your Kompakt or Android phone.
 - **Device builds** require the Android Rust targets and NDK 27.1.12297006. Run `boltffi pack android --release` from `crates/lytt-ffi` to include native libraries before assembling an APK.
 - **Sync scope** covers paired Lytt peers. [Heim](https://github.com/atlifylabs/heim) uses a separate replica protocol and cannot currently serve the Lytt queue or audio library.
-- **Downloads** are on GitHub Releases with `SHA256SUMS.txt`. Version 0.1.0 has no signed self-update manifest.
+- **Downloads** are on GitHub Releases with `SHA256SUMS.txt`. Version 0.1.0 has no signed self-update manifest. Install the first signed build manually. In later desktop builds, choose **Settings → About → Check for updates**. Lytt verifies both the manifest and the installer using [its public key](release/minisign.pub) and checks the version before installation. Checks run on request. Debug builds and builds without `self-update` link to the releases page.
 - **Local SDK linking:** Run `../standards/scripts/link-local.sh on` to develop against a sibling `../sdk` checkout (`off` before committing).
 
 ## License

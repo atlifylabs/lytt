@@ -1,5 +1,6 @@
 //! The settings page: Iroh 1.7 P2P pairing, sync preferences, appearance, tools, and about.
 
+use atlify_updater::{ErrorKind, UpdateStatus};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -672,6 +673,32 @@ impl Lytt {
 
     fn about_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
+        let status = self.updater.read(cx).status();
+        let manual =
+            !atlify_updater::can_self_update() || atlify_updater::requires_manual_download(status);
+        let (label, busy) = match status {
+            _ if manual => ("View releases", false),
+            UpdateStatus::Checking => ("Checking…", true),
+            UpdateStatus::Available(_) => ("Install update", false),
+            UpdateStatus::Downloading { .. } => ("Cancel", false),
+            UpdateStatus::Installing => ("Installing…", true),
+            UpdateStatus::Staged(_) => ("Restart Lytt", false),
+            UpdateStatus::Errored(_) => ("Try again", false),
+            _ => ("Check for updates", false),
+        };
+        let summary = match status {
+            _ if manual => "Download updates manually".to_string(),
+            UpdateStatus::Idle | UpdateStatus::Checking => "Software updates".to_string(),
+            UpdateStatus::Errored(error) => match error.kind() {
+                ErrorKind::Verification => "Signature verification failed",
+                ErrorKind::Network => "Could not reach the update server",
+                ErrorKind::Metadata => "Update information unavailable",
+                _ => "Update failed",
+            }
+            .to_string(),
+            _ => atlify_updater::status_summary(status, env!("CARGO_PKG_VERSION")),
+        };
+
         section("About", cx)
             .child(
                 h_flex()
@@ -698,7 +725,44 @@ impl Lytt {
                             .on_click(|_, _, cx| cx.open_url("https://github.com/atlifylabs/lytt")),
                     ),
             )
+            .child(
+                h_flex()
+                    .py_3()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(summary),
+                    )
+                    .child(
+                        Button::new("lytt-update")
+                            .small()
+                            .label(label)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.update_action(cx))),
+                    ),
+            )
             .into_any_element()
+    }
+
+    fn update_action(&mut self, cx: &mut Context<Self>) {
+        let status = self.updater.read(cx).status().clone();
+        if !atlify_updater::can_self_update() || atlify_updater::requires_manual_download(&status) {
+            cx.open_url(&crate::update_config().releases_url);
+            return;
+        }
+        self.updater.update(cx, |updater, cx| match status {
+            UpdateStatus::Available(_) => updater.download_and_install(cx),
+            UpdateStatus::Downloading { .. } => updater.cancel(cx),
+            UpdateStatus::Staged(_) => updater.restart(cx),
+            UpdateStatus::Checking | UpdateStatus::Installing => {}
+            _ => updater.check(cx),
+        });
     }
 }
 
