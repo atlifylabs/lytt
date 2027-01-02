@@ -261,6 +261,7 @@ impl Lytt {
                             cx.listener(|this, _, window, cx| this.take_from_phone(window, cx)),
                         ),
                 )
+                .child(self.queue_toggle(cx))
                 .into_any_element(),
         )
     }

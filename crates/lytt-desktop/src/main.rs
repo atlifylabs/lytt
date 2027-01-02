@@ -16,11 +16,14 @@ mod library;
 mod library_tests;
 mod logging;
 mod player;
+mod queue;
 mod row;
+mod search;
 mod settings;
 mod sidebar;
 mod storage;
 mod theme;
+mod track_menu;
 
 use std::sync::Arc;
 

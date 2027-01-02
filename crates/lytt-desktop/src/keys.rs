@@ -17,17 +17,13 @@ impl Lytt {
         self.select(Selection::Settings, cx);
         cx.notify();
     }
-    pub(crate) fn find_track(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.select(Selection::Search, cx);
-        self.search.read(cx).focus_handle(cx).focus(window, cx);
-    }
     pub(crate) fn keyboard(
         &mut self,
         ks: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.focus.contains_focused(window, cx) || ks.modifiers.alt {
+        if ks.modifiers.alt {
             return false;
         }
         let primary = if cfg!(target_os = "macos") {
@@ -36,18 +32,8 @@ impl Lytt {
             ks.modifiers.control
         };
         let key = ks.key.as_str();
-        if key == "escape" && self.selection == Selection::Search {
-            self.focus.focus(window, cx);
-            self.select(self.search_return, cx);
-            return true;
-        }
-        if key == "enter"
-            && self.selection == Selection::Search
-            && self.search.read(cx).focus_handle(cx).is_focused(window)
-        {
-            self.focus.focus(window, cx);
-            self.play_list(None, false, cx);
-            return true;
+        if self.finder.is_some() {
+            return self.finder_key(key, primary, window, cx);
         }
         if ks.modifiers.shift {
             return false;
@@ -61,7 +47,7 @@ impl Lytt {
                 "2" => self.select(Selection::Podcasts, cx),
                 "3" => self.select(Selection::Audiobooks, cx),
                 "4" => self.select(Selection::Playlists, cx),
-                "5" => self.select(Selection::Queue, cx),
+                "5" => self.toggle_queue(cx),
                 "6" => self.select(Selection::Latest, cx),
                 "," => self.preferences(Page::General, cx),
                 "/" | "f1" => self.preferences(Page::Shortcuts, cx),
@@ -76,12 +62,7 @@ impl Lytt {
                     self.player.toggle()
                 }
                 "left" | "right" if self.player.id().is_some() => {
-                    let v = &self.player.view;
-                    self.player.seek(if key == "left" {
-                        v.pos.saturating_sub(10000)
-                    } else {
-                        v.pos.saturating_add(10000).min(v.total.saturating_sub(1))
-                    });
+                    self.player.skip_ten(key == "right");
                 }
                 "up" | "down" if self.player.id().is_some() => {
                     self.player

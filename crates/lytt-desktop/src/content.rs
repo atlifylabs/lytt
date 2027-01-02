@@ -21,11 +21,7 @@ impl Lytt {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let body = match self.selection {
-            Selection::Search
-            | Selection::Music
-            | Selection::Podcasts
-            | Selection::Audiobooks
-            | Selection::Queue => self.library_page(cx),
+            Selection::Music | Selection::Podcasts | Selection::Audiobooks => self.library_page(cx),
             Selection::Settings => self.render_settings(window, cx).into_any_element(),
             Selection::Feed(_) => match self.selected_feed().cloned() {
                 Some(feed) => v_flex()

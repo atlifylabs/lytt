@@ -1,4 +1,4 @@
-//! The title bar and the left-hand column: views, subscriptions, the phone.
+//! Title bar, library navigation and Discover sources.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 
@@ -102,6 +102,28 @@ impl Lytt {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Lytt"),
+                    )
+                    .child(div().w(px(1.)).h_4().mx_1().bg(theme.border))
+                    .child(
+                        h_flex()
+                            .id("connection-status")
+                            .gap_1()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(status_button(
+                                "phone-status",
+                                crate::icons::LyttIcon::Smartphone,
+                                phone,
+                                phone_tip,
+                                crate::settings::Page::Devices,
+                            ))
+                            .child(status_button(
+                                "home-status",
+                                crate::icons::LyttIcon::Home,
+                                home,
+                                home_tip.into(),
+                                crate::settings::Page::Storage,
+                            )),
                     ),
             )
             .child(
@@ -116,21 +138,6 @@ impl Lytt {
                     // never sees the mouse being released.
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(status_button(
-                        "phone-status",
-                        crate::icons::LyttIcon::Smartphone,
-                        phone,
-                        phone_tip,
-                        crate::settings::Page::Devices,
-                    ))
-                    .child(status_button(
-                        "home-status",
-                        crate::icons::LyttIcon::Home,
-                        home,
-                        home_tip.into(),
-                        crate::settings::Page::Storage,
-                    ))
-                    .child(div().h_4().mx_1().w(px(1.)).bg(theme.border))
                     .child(
                         Button::new("add")
                             .ghost()
@@ -157,6 +164,7 @@ impl Lytt {
                                 cx.notify();
                             })),
                     )
+                    .child(self.search_trigger(cx))
                     .child(
                         Button::new("settings")
                             .ghost()
@@ -172,24 +180,14 @@ impl Lytt {
 
     pub(crate) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::icons::LyttIcon as I;
-        let mut nav = v_flex().p_2().gap_0p5().child(self.nav_item(
-            "search",
-            I::Search,
-            "Search",
-            Some(format!("{}K", crate::keys::COMMAND)),
-            Selection::Search,
-            cx,
-        ));
+        let mut nav = v_flex().p_2().gap_0p5();
         for (id, picture, label, page) in [
             ("music", I::Music, "Music", Selection::Music),
             ("podcasts", I::AudioLines, "Podcasts", Selection::Podcasts),
             ("books", I::Book, "Audiobooks", Selection::Audiobooks),
             ("playlists", I::Queue, "Playlists", Selection::Playlists),
-            ("queue", I::AddQueue, "Queue", Selection::Queue),
         ] {
-            let count = (page == Selection::Queue && !self.player.queue.is_empty())
-                .then(|| self.player.queue.len().to_string());
-            nav = nav.child(self.nav_item(id, picture, label, count, page, cx));
+            nav = nav.child(self.nav_item(id, picture, label, None, page, cx));
         }
         let (active, failed) = self.download_counts;
         if active + failed > 0 {
@@ -364,12 +362,8 @@ impl Lytt {
                 )
             })
             .on_click(cx.listener(move |this, _, window, cx| {
-                if target == Selection::Search {
-                    this.find_track(window, cx)
-                } else {
-                    this.focus.focus(window, cx);
-                    this.select(target, cx)
-                }
+                this.focus.focus(window, cx);
+                this.select(target, cx);
             }))
     }
 

@@ -859,6 +859,18 @@ impl Engine {
         inner.emit(Event::FeedsChanged);
     }
 
+    /// Explicit last-copy deletion after the user confirmed this exact file.
+    pub fn delete_single_download(&self, shown: &Episode, stamp: &str) -> Result<()> {
+        self.inner.store.delete_single_download(
+            shown,
+            stamp,
+            &[self.settings().library_dir, self.data_dir().join("outbox")],
+        )?;
+        self.inner.emit(Event::EpisodesChanged);
+        self.inner.emit(Event::FeedsChanged);
+        Ok(())
+    }
+
     /// Remove every failed download from the list (one-offs are deleted;
     /// feed episodes return to their normal available state).
     pub fn clear_failed(&self) {

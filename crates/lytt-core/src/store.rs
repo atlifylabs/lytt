@@ -615,6 +615,58 @@ impl Store {
             .next())
     }
 
+    /// Only remove a single, unchanged, managed download. A track that gained
+    /// a replica while the dialog was open needs the normal storage workflow.
+    pub fn delete_single_download(
+        &self,
+        shown: &Episode,
+        stamp: &str,
+        roots: &[PathBuf],
+    ) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let e = tx.query_row(
+            &format!("SELECT {EPISODE_COLUMNS} {EPISODE_FROM} WHERE e.id=?1"),
+            [shown.id],
+            episode_from_row,
+        )?;
+        anyhow::ensure!(
+            e.state == EpisodeState::Downloaded
+                && !e.on_device()
+                && !e.library.stored
+                && e.local_path == shown.local_path
+                && e.library.audio_id == shown.library.audio_id
+                && e.library.file_stamp.as_deref().is_none_or(|s| s == stamp),
+            "Download changed"
+        );
+        let path = e.local_path.as_ref().context("Missing download")?;
+        anyhow::ensure!(
+            !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM episodes WHERE local_path=?1 AND id<>?2)",
+                params![path.to_string_lossy(), e.id],
+                |row| row.get::<_, bool>(0)
+            )?,
+            "Shared download"
+        );
+        let real = path.canonicalize()?;
+        anyhow::ensure!(
+            roots
+                .iter()
+                .any(|root| root.canonicalize().is_ok_and(|r| real.starts_with(r)))
+                && !path.is_symlink()
+                && crate::library::file_stamp(path)? == stamp,
+            "Unexpected file"
+        );
+        if e.feed_id.is_none() {
+            tx.execute("DELETE FROM episodes WHERE id=?1", [e.id])?;
+        } else {
+            tx.execute("UPDATE episodes SET state='available',local_path=NULL,pinned=0,file_stamp=NULL,audio_id=NULL WHERE id=?1",[e.id])?;
+        }
+        std::fs::remove_file(path)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// A feed's episodes: playlists in their own order, shows newest first.
     pub fn episodes_for_feed(&self, feed_id: FeedId) -> Result<Vec<Episode>> {
         self.query_episodes(

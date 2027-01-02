@@ -212,6 +212,8 @@ pub fn pick_playlists(
                         div()
                             .text_xs()
                             .text_color(muted)
+                            .flex_none()
+                            .h_5()
                             .truncate()
                             .child(title.clone()),
                     )

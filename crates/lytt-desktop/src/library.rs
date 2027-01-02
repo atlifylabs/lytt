@@ -5,13 +5,12 @@ use crate::{
     row::Picture,
 };
 use atlify_heim::files::Source;
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::Input,
     notification::{Notification, NotificationType},
     slider::Slider,
     v_flex,
@@ -20,7 +19,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lytt_core::{Episode, EpisodeId};
 use rand::seq::SliceRandom;
-use std::collections::HashMap;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -52,15 +50,6 @@ pub(crate) fn time(ms: u64) -> String {
 impl Lytt {
     pub fn library_items(&self) -> Vec<Episode> {
         let mut rows = self.engine.library_store().library().unwrap_or_default();
-        if self.selection == Selection::Queue {
-            let mut by_id: HashMap<_, _> = rows.into_iter().map(|e| (e.id, e)).collect();
-            return self
-                .player
-                .queue
-                .iter()
-                .filter_map(|id| by_id.remove(id))
-                .collect();
-        }
         let played = |e: &Episode| e.library.played_ms.max(e.library.phone_update_ms);
         rows.retain(|e| {
             if self
@@ -70,19 +59,13 @@ impl Lytt {
             {
                 return false;
             }
-            let matches = match self.filter {
+            match self.filter {
                 Filter::All => true,
                 Filter::Liked => e.library.liked,
                 Filter::Offline => e.local_path.as_ref().is_some_and(|p| p.is_file()),
                 Filter::Recent => played(e) > 0,
                 Filter::InProgress => e.resume_ms() > 0,
-            };
-            matches
-                && (self.selection != Selection::Search
-                    || self.query.is_empty()
-                    || [e.title.as_str(), e.by(), e.show.as_str()]
-                        .iter()
-                        .any(|s| s.to_lowercase().contains(&self.query)))
+            }
         });
         if self.filter == Filter::Recent {
             rows.sort_by_key(|e| std::cmp::Reverse(played(e)));
@@ -125,8 +108,6 @@ impl Lytt {
                 this.imports = false;
                 if total > 0 {
                     this.filter = Filter::All;
-                    this.search.update(cx, |v, cx| v.set_value("", window, cx));
-                    this.query.clear();
                     this.reload_episodes();
                     let (title, kind) = if total == count {
                         (
@@ -249,14 +230,8 @@ impl Lytt {
             })
         });
         if let Some(id) = first {
-            if self.selection == Selection::Queue && !shuffle {
-                self.player.start(id)
-            } else {
-                self.player.replace(ids, id);
-            }
-            if self.selection == Selection::Queue {
-                self.reload_episodes()
-            }
+            self.player.replace(ids, id);
+            self.panel.play_started();
         }
         cx.notify()
     }
@@ -310,39 +285,21 @@ impl Lytt {
         .into_any_element()
     }
     pub fn library_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let queue = self.selection == Selection::Queue;
         let mut actions = vec![];
-        if !queue {
-            actions.push(
-                Button::new("import")
-                    .small()
-                    .ghost()
-                    .disabled(self.imports)
-                    .icon(icon(I::FolderOpen))
-                    .label(if self.imports {
-                        "Importing…"
-                    } else {
-                        "Import files"
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.import_audio(window, cx)))
-                    .into_any_element(),
-            );
-        }
-        if queue && !self.episodes.is_empty() {
-            actions.push(
-                Button::new("clear-queue")
-                    .ghost()
-                    .small()
-                    .label("Clear queue")
-                    .tooltip("Keep only the current track")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.player.clear_queue();
-                        this.reload_episodes();
-                        cx.notify()
-                    }))
-                    .into_any_element(),
-            );
-        }
+        actions.push(
+            Button::new("import")
+                .small()
+                .ghost()
+                .disabled(self.imports)
+                .icon(icon(I::FolderOpen))
+                .label(if self.imports {
+                    "Importing…"
+                } else {
+                    "Import files"
+                })
+                .on_click(cx.listener(|this, _, window, cx| this.import_audio(window, cx)))
+                .into_any_element(),
+        );
         if !self.episodes.is_empty() {
             actions.push(self.play_all(true, cx));
             actions.push(self.play_all(false, cx));
@@ -350,16 +307,10 @@ impl Lytt {
         let title = match self.selection {
             Selection::Audiobooks => "Audiobooks",
             Selection::Podcasts => "Podcasts",
-            Selection::Search => "Search",
-            Selection::Queue => "Queue",
             _ => "Music",
         };
         let subtitle = if self.episodes.is_empty() {
-            if queue {
-                "Your listening order".into()
-            } else {
-                "On this computer and your connected devices".into()
-            }
+            "Across your devices".into()
         } else {
             let secs: u64 = self
                 .episodes
@@ -375,55 +326,40 @@ impl Lytt {
         let mut page = v_flex()
             .size_full()
             .child(self.plain_header(title, subtitle, actions, cx));
-        if !queue {
-            if self.selection == Selection::Search {
-                page = page.child(
-                    div()
-                        .px_5()
-                        .pt_3()
-                        .child(Input::new(&self.search).cleanable(true)),
-                );
+        let mut filters = h_flex().px_5().py_2().gap_1();
+        for (name, filter) in [
+            ("All", Filter::All),
+            ("Offline", Filter::Offline),
+            ("Liked", Filter::Liked),
+            ("Recent", Filter::Recent),
+            ("In progress", Filter::InProgress),
+        ] {
+            if filter == Filter::InProgress && self.selection == Selection::Music {
+                continue;
             }
-            let mut filters = h_flex().px_5().py_2().gap_1();
-            for (name, filter) in [
-                ("All", Filter::All),
-                ("Offline", Filter::Offline),
-                ("Liked", Filter::Liked),
-                ("Recent", Filter::Recent),
-                ("In progress", Filter::InProgress),
-            ] {
-                if filter == Filter::InProgress && self.selection == Selection::Music {
-                    continue;
-                }
-                let btn = Button::new(name).small().label(name);
-                filters = filters.child(
-                    (if self.filter == filter {
-                        btn.primary()
-                    } else {
-                        btn.ghost()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.filter = filter;
-                        this.list_scroll = gpui_kit::component::VirtualListScrollHandle::new();
-                        this.reload_episodes();
-                        cx.notify()
-                    })),
-                );
-            }
-            page = page.child(filters);
+            let btn = Button::new(name).small().label(name);
+            filters = filters.child(
+                (if self.filter == filter {
+                    btn.primary()
+                } else {
+                    btn.ghost()
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.filter = filter;
+                    this.list_scroll = gpui_kit::component::VirtualListScrollHandle::new();
+                    this.reload_episodes();
+                    cx.notify()
+                })),
+            );
         }
+        page = page.child(filters);
         if self.episodes.is_empty() {
-            let hint = if queue {
-                "Play a track or use Add to queue to line up music."
-            } else if (self.selection == Selection::Search && !self.query.is_empty())
-                || self.filter != Filter::All
-            {
-                "No matching tracks. Try All or clear your search."
+            let hint = if self.filter != Filter::All {
+                "No matching tracks. Try All."
             } else {
                 "Import audio files from this computer, connect your player, or download a track from Discover."
             };
-            page =
-                page.child(self.empty_note(if queue { I::Queue } else { I::Headphones }, hint, cx));
+            page = page.child(self.empty_note(I::Headphones, hint, cx));
         } else {
             page = page.child(self.episode_list(cx));
         }
@@ -446,9 +382,6 @@ impl Lytt {
             None if e.on_device() => (I::Smartphone, "Phone offline"),
             None => (I::CircleAlert, "Missing file"),
         };
-        let liked = e.library.liked;
-        let queued = self.player.queue.contains(&id);
-        let queue = self.selection == Selection::Queue;
         let progress = self.downloading.get(&id).map(|p| p.load(Ordering::Relaxed));
         let busy = progress.is_some();
         let duration = e
@@ -484,6 +417,9 @@ impl Lytt {
                         .child(format!("{percent}%")),
                 )
             })
+            .when(e.library.liked, |row| {
+                row.child(icon(I::Liked).size_3p5().text_color(t.muted_foreground))
+            })
             .when(!busy, |r| {
                 r.child(
                     h_flex()
@@ -505,119 +441,9 @@ impl Lytt {
                     .text_color(t.muted_foreground)
                     .child(duration),
             )
-            .child(
-                div()
-                    .w(px(32.))
-                    .ml_1()
-                    .when(availability.can_download(), |row| {
-                        let item = e.clone();
-                        row.child(
-                            Button::new(("save", key))
-                                .small()
-                                .ghost()
-                                .icon(icon(if busy { I::Clock } else { I::ArrowDownToLine }))
-                                .disabled(busy)
-                                .tooltip(if busy {
-                                    "Downloading for offline"
-                                } else {
-                                    "Download for offline"
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.save_offline(item.clone(), window, cx)
-                                })),
-                        )
-                    }),
-            )
-            .child(
-                Button::new(("like", key))
-                    .small()
-                    .ghost()
-                    .icon(icon(if liked { I::Liked } else { I::Heart }))
-                    .tooltip(if liked {
-                        "Remove from Liked"
-                    } else {
-                        "Like on this device"
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.engine.library_store().set_liked(id, !liked).is_ok() {
-                            this.reload_episodes();
-                            cx.notify()
-                        }
-                    })),
-            )
-            .when(queue, |row| {
-                let index = self.player.queue.iter().position(|v| *v == id).unwrap_or(0);
-                let mut controls = row;
-                for (name, direction, picture, hint, disabled) in [
-                    ("queue-up", -1, I::Up, "Move up", index == 0),
-                    (
-                        "queue-down",
-                        1,
-                        I::Down,
-                        "Move down",
-                        index + 1 >= self.player.queue.len(),
-                    ),
-                ] {
-                    controls = controls.child(
-                        Button::new((name, key))
-                            .ghost()
-                            .small()
-                            .icon(icon(picture))
-                            .tooltip(hint)
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.player.move_in_queue(id, direction);
-                                this.reload_episodes();
-                                cx.notify();
-                            })),
-                    );
-                }
-                controls
-            })
-            .child(
-                h_flex()
-                    .gap_1()
-                    .when(!queue, |group| {
-                        group
-                            .invisible()
-                            .group_hover("track-row", |style| style.visible())
-                    })
-                    .child(
-                        Button::new(("enqueue", key))
-                            .small()
-                            .ghost()
-                            .icon(icon(if queue {
-                                I::Minus
-                            } else if queued {
-                                I::Queue
-                            } else {
-                                I::AddQueue
-                            }))
-                            .tooltip(if queue {
-                                "Remove from queue"
-                            } else if queued {
-                                "View queue"
-                            } else {
-                                "Add to queue"
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if queue {
-                                    this.player.remove(id);
-                                    this.reload_episodes()
-                                } else if queued {
-                                    this.select(Selection::Queue, cx)
-                                } else {
-                                    this.player.enqueue(id)
-                                }
-                                cx.notify()
-                            })),
-                    )
-                    .child(self.row_playlist_controls(e, cx)),
-            )
-            .child(self.track_actions(e, cx));
+            .child(self.track_button(id, false, cx));
         h_flex()
             .id(("track", key))
-            .group("track-row")
             .h(px(ROW_HEIGHT))
             .w_full()
             .px_5()
@@ -658,47 +484,8 @@ impl Lytt {
                     })),
             )
             .child(right)
+            .context_menu(self.track_menu(id, false, cx))
             .into_any_element()
-    }
-
-    fn track_actions(&self, e: &Episode, cx: &Context<Self>) -> AnyElement {
-        let id = e.id;
-        let current = self.player.id() == Some(id);
-        let status = self.player.catalog.availability(e);
-        let phone = self.player.catalog.phone_download(e);
-        let allowed = self.storage.phone.as_ref().is_some_and(|p| p.manageable);
-        let local = e.library.pinned
-            && e.library.file_stamp.is_some()
-            && status.local
-            && !current
-            && (e.library.stored || status.peer_online);
-        let remote = phone && (e.library.stored || status.local);
-        let both = local && remote && e.library.stored;
-        let backup = status.local && !e.library.stored && self.player.catalog.home.enabled();
-        let weak = cx.entity().downgrade();
-        Button::new(("track-menu",id as u64)).small().ghost().icon(icon(I::More)).tooltip("Track options")
-        .dropdown_menu_with_anchor(Anchor::TopRight,move|menu,_,_|{
-            let action=|name:&'static str,op:fn(&mut Lytt,EpisodeId,&mut Window,&mut Context<Lytt>)|{
-                let weak=weak.clone();
-                PopupMenuItem::new(name).on_click(move|_,window,cx|{
-                    let _=weak.update(cx,|this,cx|op(this,id,window,cx));
-                })
-            };
-            let mut menu=menu.item(action("Play next", |this,id,_,cx|{this.player.play_next(id);this.reload_episodes();cx.notify()})
-                .icon(icon(I::NextInQueue)).disabled(current||status.preferred().is_none()))
-              .item(action("Play last in queue",|this,id,_,cx|{this.player.enqueue(id);this.reload_episodes();cx.notify()})
-                 .disabled(current || status.preferred().is_none()));
-            if backup {menu=menu.separator().item(action("Back up to Heim",|this,id,w,cx|this.backup_one(id,w,cx)));}
-            if local || remote { menu=menu.separator(); }
-            if local {menu=menu.item(action("Remove from this computer",|this,id,w,cx|this.remove_copies(id,true,false,w,cx)));}
-            if remote && allowed {
-                menu=menu.item(action("Remove from phone",|this,id,w,cx|this.remove_copies(id,false,true,w,cx)));
-                if both {menu=menu.item(action("Remove both downloads",|this,id,w,cx|this.remove_copies(id,true,true,w,cx)));}
-            } else if remote {
-                menu=menu.item(action("Manage phone storage…",|this,_,_,cx|this.preferences(crate::settings::Page::Storage,cx)));
-            }
-            menu
-        }).into_any_element()
     }
 
     pub fn now_playing(&self, cx: &Context<Self>) -> AnyElement {
@@ -741,6 +528,22 @@ impl Lytt {
                 this.player.repeat = !this.player.repeat;
                 cx.notify()
             }));
+        let skip = |forward: bool| {
+            let (id, glyph, tip) = if forward {
+                ("forward-ten", I::ForwardTen, "Forward 10 seconds · →")
+            } else {
+                ("back-ten", I::RewindTen, "Back 10 seconds · ←")
+            };
+            Button::new(id)
+                .ghost()
+                .icon(icon(glyph).size_5())
+                .tooltip(tip)
+                .disabled(current.is_none() || view.total == 0 || view.error)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.player.skip_ten(forward);
+                    cx.notify()
+                }))
+        };
         let controls = h_flex()
             .justify_center()
             .gap_2()
@@ -762,6 +565,7 @@ impl Lytt {
                         cx.notify()
                     })),
             )
+            .child(skip(false))
             .child(
                 Button::new("play-pause")
                     .primary()
@@ -774,6 +578,7 @@ impl Lytt {
                         cx.notify()
                     })),
             )
+            .child(skip(true))
             .child(
                 Button::new("next")
                     .ghost()
@@ -856,16 +661,7 @@ impl Lytt {
                     } else {
                         repeat.ghost()
                     })
-                    .child(
-                        Button::new("show-queue")
-                            .ghost()
-                            .small()
-                            .icon(icon(I::Queue))
-                            .tooltip("View queue")
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.select(Selection::Queue, cx)),
-                            ),
-                    )
+                    .child(self.queue_toggle(cx))
                     .child(icon(I::Volume).size_4())
                     .child(
                         div().w(px(96.)).child(

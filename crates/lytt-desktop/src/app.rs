@@ -30,12 +30,10 @@ pub const ROW_HEIGHT: f32 = 56.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
-    Search,
     Music,
     Podcasts,
     Audiobooks,
     Playlists,
-    Queue,
     Latest,
     Transfers,
     Playlist(PlaylistId),
@@ -65,10 +63,10 @@ pub struct Lytt {
     pub(crate) settings_page: crate::settings::Page,
     pub(crate) sources_open: bool,
     pub(crate) storage: crate::storage::StorageView,
-    pub(crate) search_return: Selection,
+    pub(crate) panel: crate::queue::QueuePanel,
+    pub(crate) finder: Option<crate::search::Finder>,
     pub(crate) player: Player,
     pub(crate) filter: Filter,
-    pub(crate) query: String,
     pub(crate) search: Entity<InputState>,
     pub(crate) seek: Entity<SliderState>,
     pub(crate) volume: Entity<SliderState>,
@@ -172,7 +170,9 @@ impl Lytt {
                 cx,
             )
         });
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search your library"));
+        let search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search tracks, artists, shows and playlists…")
+        });
         let seek = cx.new(|_| SliderState::new().max(10000.).step(1.));
         let volume = cx.new(|_| {
             SliderState::new()
@@ -181,9 +181,11 @@ impl Lytt {
                 .default_value(player.volume * 100.)
         });
         let weak = cx.entity().downgrade();
+        let player_window = window.window_handle().window_id();
         let subscriptions = vec![
             cx.intercept_keystrokes(move |ev: &KeystrokeEvent, window, cx| {
-                if !window.has_active_dialog(cx)
+                if window.window_handle().window_id() == player_window
+                    && !window.has_active_dialog(cx)
                     && weak
                         .update(cx, |this, cx| this.keyboard(&ev.keystroke, window, cx))
                         .unwrap_or(false)
@@ -192,10 +194,10 @@ impl Lytt {
                 }
             }),
             cx.subscribe(&search, |this: &mut Self, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.query = input.read(cx).value().trim().to_lowercase();
-                    this.list_scroll = VirtualListScrollHandle::new();
-                    this.reload_episodes();
+                if matches!(event, InputEvent::Change)
+                    && let Some(finder) = &mut this.finder
+                {
+                    finder.filter(input.read(cx).value().as_ref());
                     cx.notify();
                 }
             }),
@@ -347,12 +349,13 @@ impl Lytt {
         let mut this = Lytt {
             home_panel,
             audio_panel,
+            panel: crate::queue::QueuePanel::new(&player),
             player,
             search,
             seek,
             volume,
             filter: Filter::All,
-            query: String::new(),
+            finder: None,
             dragging: false,
             imports: false,
             downloading: Default::default(),
@@ -376,7 +379,6 @@ impl Lytt {
             selection: Selection::Music,
             settings_page: crate::settings::Page::General,
             storage: Default::default(),
-            search_return: Selection::Music,
             episodes: Vec::new(),
             row_sizes: Rc::new(Vec::new()),
             list_scroll: VirtualListScrollHandle::new(),
@@ -432,11 +434,13 @@ impl Lytt {
                 self.select(Selection::Feed(id), cx);
             }
             Event::EpisodesChanged => {
+                self.panel.invalidate(None);
                 self.player.refresh_active();
                 self.reload_episodes();
                 self.count_waiting();
             }
             Event::EpisodeChanged(id) => {
+                self.panel.invalidate(Some(id));
                 if self.player.id() == Some(id) {
                     self.player.refresh_active();
                 }
@@ -452,11 +456,9 @@ impl Lytt {
                         if matches!(
                             self.selection,
                             Selection::Transfers
-                                | Selection::Search
                                 | Selection::Music
                                 | Selection::Podcasts
                                 | Selection::Audiobooks
-                                | Selection::Queue
                         ) =>
                     {
                         self.reload_episodes()
@@ -519,11 +521,7 @@ impl Lytt {
 
     pub(crate) fn reload_episodes(&mut self) {
         self.episodes = match self.selection {
-            Selection::Search
-            | Selection::Music
-            | Selection::Podcasts
-            | Selection::Audiobooks
-            | Selection::Queue => self.library_items(),
+            Selection::Music | Selection::Podcasts | Selection::Audiobooks => self.library_items(),
             Selection::Latest => self.engine.latest(200),
             Selection::Transfers => self
                 .engine
@@ -569,7 +567,7 @@ impl Lytt {
             "audiobooks" => self.select(Selection::Audiobooks, cx),
             "playlists" => self.select(Selection::Playlists, cx),
             "settings" => self.select(Selection::Settings, cx),
-            "queue" => self.select(Selection::Queue, cx),
+            "queue" => self.show_queue(cx),
             "discover" => self.select(Selection::Latest, cx),
             "feed" => {
                 if let Some(feed) = self.feeds.first() {
@@ -597,10 +595,6 @@ impl Lytt {
         // Leaving a feed clears its "new" markers: they have been seen.
         if let Selection::Feed(id) = self.selection {
             self.engine.mark_seen(id);
-        }
-        if selection == Selection::Search {
-            self.search_return = self.selection;
-            self.filter = Filter::All;
         }
         if selection == Selection::Music && self.filter == Filter::InProgress {
             self.filter = Filter::All;
@@ -920,6 +914,9 @@ impl Render for Lytt {
         }
         let theme = cx.theme();
         let (background, foreground) = (theme.background, theme.foreground);
+        let width = f32::from(window.viewport_size().width);
+        let panel = self.render_queue(width, cx);
+        let search = self.search_modal(cx);
         div()
             .id("lytt")
             .key_context("Lytt")
@@ -936,8 +933,10 @@ impl Render for Lytt {
                     .flex_1()
                     .min_h_0()
                     .child(self.render_sidebar(cx))
-                    .child(self.render_content(window, cx)),
+                    .child(self.render_content(window, cx))
+                    .children(panel),
             )
             .child(self.now_playing(cx))
+            .children(search)
     }
 }

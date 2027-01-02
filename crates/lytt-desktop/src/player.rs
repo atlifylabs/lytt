@@ -354,6 +354,11 @@ impl Player {
         self.queue.insert(index, id);
         self.persist();
     }
+    pub fn reorder(&mut self, id: EpisodeId, target: EpisodeId) {
+        if reorder(&mut self.queue, id, target) {
+            self.persist();
+        }
+    }
     pub fn move_in_queue(&mut self, id: EpisodeId, dir: isize) {
         if let Some(i) = self.queue.iter().position(|k| *k == id)
             && let Some(j) = i.checked_add_signed(dir)
@@ -427,6 +432,19 @@ impl Player {
             self.step(1, false)
         }
     }
+    pub fn skip_ten(&mut self, forward: bool) {
+        let v = &self.view;
+        if v.total == 0 || v.error {
+            return;
+        }
+        let pos = if forward {
+            v.pos.saturating_add(10_000).min(v.total.saturating_sub(1))
+        } else {
+            v.pos.saturating_sub(10_000)
+        };
+        self.seek(pos);
+    }
+
     pub fn seek(&mut self, pos: u64) {
         if let Some(state) = &self.active {
             let mut s = state.lock().unwrap();
@@ -547,5 +565,35 @@ mod tests {
             state,
         };
         assert_eq!(reader.read(&mut [0; 8]).unwrap(), 0);
+    }
+}
+
+// Resolve both IDs on drop. The queue may change while a row is in flight.
+fn reorder(queue: &mut Vec<EpisodeId>, id: EpisodeId, target: EpisodeId) -> bool {
+    let index = |id| queue.iter().position(|q| *q == id);
+    let (Some(from), Some(to)) = (index(id), index(target)) else {
+        return false;
+    };
+    if from == to {
+        return false;
+    }
+    let track = queue.remove(from);
+    queue.insert(to, track);
+    true
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::reorder;
+    #[test]
+    fn drag_in_both_directions_and_ignore_stale_rows() {
+        let mut q = vec![1, 2, 3, 4];
+        assert!(reorder(&mut q, 1, 4));
+        assert_eq!(q, [2, 3, 4, 1]);
+        assert!(reorder(&mut q, 4, 2));
+        assert!(!reorder(&mut q, 2, 2));
+        assert!(!reorder(&mut q, 5, 1));
+        assert!(!reorder(&mut q, 1, 5));
+        assert_eq!(q, [4, 2, 3, 1]);
     }
 }

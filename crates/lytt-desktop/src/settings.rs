@@ -216,11 +216,13 @@ impl Lytt {
                     (
                         "Library",
                         vec![
-                            ("Search all tracks", "+K"),
-                            ("Play first match", "Enter"),
+                            ("Search your library", "+K  /  +F"),
+                            ("Move through search results", "↑  /  ↓"),
+                            ("Play or open selected result", "Enter"),
                             ("Return from search", "Esc"),
                             ("Music, podcasts, audiobooks, playlists", "+1  –  +4"),
-                            ("Queue and Discover", "+5  /  +6"),
+                            ("Show or hide queue", "+5"),
+                            ("Discover", "+6"),
                             ("Add a source or track", "+N"),
                             ("Refresh sources", "+R  /  F5"),
                         ],

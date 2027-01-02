@@ -351,3 +351,29 @@ fn import_backup_stream_keep_and_reopen_offline() -> Result<()> {
     assert_eq!(std::fs::read(original)?, wav);
     Ok(())
 }
+
+#[test]
+fn deletion_only_removes_the_confirmed_library_copy() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("original.wav");
+    let library = tmp.path().join("library");
+    std::fs::write(&source, silence())?;
+    let store = Store::open(&tmp.path().join("lytt.db"))?;
+    let id = store.import_track(&library, &source)?;
+    let shown = store.episode(id)?.unwrap();
+    let copy = shown.local_path.as_ref().unwrap();
+    let stamp = lytt_core::library::file_stamp(copy)?;
+    assert!(store.delete_single_download(&shown, &stamp, &[]).is_err());
+    let roots = &[library];
+    assert!(
+        store
+            .delete_single_download(&shown, "stale", roots)
+            .is_err()
+    );
+    assert!(copy.exists());
+    store.delete_single_download(&shown, &stamp, roots)?;
+    assert!(!copy.exists());
+    assert_eq!(std::fs::read(source)?, silence());
+    assert!(store.episode(id)?.is_none());
+    Ok(())
+}
