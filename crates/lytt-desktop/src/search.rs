@@ -34,9 +34,7 @@ struct Entry {
     by_end: usize,
 }
 
-fn fold(s: &str) -> String {
-    s.chars().flat_map(char::to_lowercase).collect()
-}
+use atlify_gpui::search::fold;
 
 impl Entry {
     fn new(target: Target, symbol: I, title: String, by: String, details: String) -> Self {
@@ -145,7 +143,9 @@ fn original_range(text: &str, range: Range<usize>) -> Range<usize> {
         if offset <= range.start {
             start = i;
         }
-        offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        offset += atlify_gpui::search::fold_char(ch)
+            .map(char::len_utf8)
+            .sum::<usize>();
         if offset >= range.end {
             return start..i + ch.len_utf8();
         }
@@ -217,7 +217,23 @@ impl Lytt {
                 .background_executor()
                 .spawn(async move {
                     engine.library_store().library().map(|tracks| {
+                        let mut artists = std::collections::BTreeMap::new();
+                        for e in &tracks {
+                            let key = lytt_core::library::artist_key(e.by());
+                            if !key.is_empty() {
+                                artists.entry(key).or_insert_with(|| {
+                                    Entry::new(
+                                        Target::Page(Selection::Artist(e.id)),
+                                        I::Headphones,
+                                        e.by().to_owned(),
+                                        "Artist".into(),
+                                        String::new(),
+                                    )
+                                });
+                            }
+                        }
                         let mut entries: Vec<_> = tracks.into_iter().map(Entry::track).collect();
+                        entries.extend(artists.into_values());
                         entries.extend(engine.playlists().into_iter().map(|p| {
                             Entry::new(
                                 Target::Page(Selection::Playlist(p.id)),
@@ -299,6 +315,19 @@ impl Lytt {
     }
 
     fn open_result(&mut self, target: Target, w: &mut Window, cx: &mut Context<Self>) {
+        let search_ids: Vec<_> = self
+            .finder
+            .as_ref()
+            .map(|f| {
+                f.results
+                    .iter()
+                    .filter_map(|i| match f.entries[*i].target {
+                        Target::Track(t) => Some(t),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         self.dismiss_search(w, cx);
         match target {
             Target::Page(selection) => self.select(selection, cx),
@@ -310,10 +339,8 @@ impl Lytt {
                 } else if let Some(e) = self.engine.episode(id)
                     && self.player.catalog.availability(&e).preferred().is_some()
                 {
-                    if !self.player.queue.contains(&id) {
-                        self.player.play_next(id);
-                    }
-                    self.player.start(id);
+                    self.player
+                        .replace(search_ids, id, self.player.shuffle, "Search");
                     self.panel.play_started();
                 } else {
                     w.push_notification(
@@ -345,6 +372,7 @@ impl Lytt {
             )
             .child(
                 Button::new("dismiss-search")
+                    .cursor_pointer()
                     .ghost()
                     .small()
                     .icon(icon(I::X))
@@ -499,6 +527,17 @@ mod tests {
             description.into(),
         )
     }
+    #[test]
+    fn curly_quotes_match_with_original_excerpts() {
+        let d = doc("We’re here", "Us", "We’re back again");
+        assert!(d.rank("we're", &["we're".into()]).is_some());
+        let end = super::fold("We’re ").len();
+        assert_eq!(
+            &d.details[super::original_range(&d.details, end..end + 4)],
+            "back"
+        );
+    }
+
     #[test]
     fn ranks_titles_first_and_finds_words_across_fields() {
         let mut f = Finder {

@@ -4,7 +4,6 @@ use atlify_updater::{ErrorKind, UpdateStatus};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -19,21 +18,27 @@ use crate::theme::MONO_FONT_FAMILY;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Page {
     General,
-    Storage,
     Devices,
+    Phone,
+    Heim,
     Discover,
     Shortcuts,
 }
 
-/// In the dark theme both the thumb and the default checked track are
-/// near white. Give the track contrast against both thumb and background.
-pub(crate) fn setting_switch(id: impl Into<ElementId>, cx: &App) -> Switch {
-    let control = Switch::new(id);
-    if cx.theme().is_dark() {
-        control.color(rgb(0x737373))
-    } else {
-        control
-    }
+pub(crate) fn setting_switch(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    on: bool,
+    cx: &App,
+) -> Button {
+    let p = atlify_gpui::AtlifyPalette::for_mode(cx.theme().is_dark());
+    Button::new(id)
+        .ghost()
+        .small()
+        .px_1()
+        .cursor_pointer()
+        .accessibility_label(format!("{label}, {}", if on { "on" } else { "off" }))
+        .child(atlify_gpui::switch_track(on, p))
 }
 
 impl Lytt {
@@ -42,7 +47,6 @@ impl Lytt {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let iroh_section = self.iroh_sync_section(cx);
         let tools_section = self.tools_section(cx);
         let about_section = self.about_section(cx);
         let theme = cx.theme().clone();
@@ -62,6 +66,7 @@ impl Lytt {
             )
             .child(
                 Button::new("change-library")
+                    .cursor_pointer()
                     .small()
                     .label("Change…")
                     .on_click(
@@ -70,6 +75,7 @@ impl Lytt {
             )
             .child(
                 Button::new("open-library")
+                    .cursor_pointer()
                     .ghost()
                     .small()
                     .icon(icon(LyttIcon::FolderOpen))
@@ -116,27 +122,38 @@ impl Lytt {
                       on: bool,
                       change: fn(&mut lytt_core::Settings, bool)|
          -> AnyElement {
-            setting_switch(id, cx)
-                .checked(on)
-                .on_click(cx.listener(move |this, on: &bool, window, cx| {
-                    let on = *on;
-                    this.update_settings(window, cx, |s| change(s, on))
-                }))
-                .into_any_element()
+            setting_switch(
+                id,
+                if id == "date-prefix" {
+                    "Date prefix"
+                } else {
+                    "Leave out Shorts"
+                },
+                on,
+                cx,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let on = !on;
+                this.update_settings(window, cx, |s| change(s, on))
+            }))
+            .into_any_element()
         };
 
         let selected = self.settings_page;
         let mut tabs = h_flex().gap_1().px_5().pb_3();
         for (name, page) in [
             ("General", Page::General),
-            ("Storage", Page::Storage),
             ("Devices", Page::Devices),
             ("Discover", Page::Discover),
             ("Shortcuts", Page::Shortcuts),
         ] {
             tabs = tabs.child(
-                segment(name, selected == page)
-                    .on_click(cx.listener(move |this, _, _, cx| this.preferences(page, cx))),
+                segment(
+                    name,
+                    selected == page
+                        || page == Page::Devices && matches!(selected, Page::Phone | Page::Heim),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.preferences(page, cx))),
             );
         }
         let content = v_flex()
@@ -159,7 +176,7 @@ impl Lytt {
                         .when(settings.keep_local_copy, |section| {
                             section.child(row(
                                 "Library folder",
-                                "A new folder is used for new downloads; files already \
+                                "The new folder applies to future downloads. Files already \
                                      downloaded stay where they are.",
                                 library.into_any_element(),
                                 true,
@@ -197,10 +214,35 @@ impl Lytt {
                     cx,
                 )))
                 .child(tools_section),
-            Page::Devices => inner.child(iroh_section).child(self.home_panel.clone()),
-            Page::Storage => inner
-                .child(self.render_storage(cx))
-                .child(self.audio_panel.clone()),
+            Page::Devices | Page::Phone | Page::Heim => {
+                let devices = h_flex().child(
+                    segmented(cx).children(
+                        [
+                            ("This computer", Page::Devices),
+                            ("Phone", Page::Phone),
+                            ("Heim", Page::Heim),
+                        ]
+                        .map(|(name, page)| {
+                            segment(name, selected == page).on_click(
+                                cx.listener(move |this, _, _, cx| this.preferences(page, cx)),
+                            )
+                        }),
+                    ),
+                );
+                let inner = inner.child(devices);
+                match selected {
+                    Page::Phone => inner
+                        .child(self.iroh_sync_section(cx))
+                        .when(self.sync_status.active_peer_id.is_some(), |g| {
+                            g.child(self.render_storage(true, cx))
+                        }),
+                    Page::Heim => inner
+                        .child(self.heim_backups(cx))
+                        .child(self.audio_panel.clone())
+                        .child(self.home_panel.clone()),
+                    _ => inner.child(self.render_storage(false, cx)),
+                }
+            }
             Page::Shortcuts => {
                 let mut list = inner;
                 for (label, actions) in [
@@ -209,6 +251,7 @@ impl Lytt {
                         vec![
                             ("Play or pause", "Space"),
                             ("Jump 10 seconds", "←  /  →"),
+                            ("Rewind or fast forward 30 seconds", "Shift ←  /  Shift →"),
                             ("Change volume by 5%", "↑  /  ↓"),
                             ("Previous or next track", "+←  /  +→"),
                         ],
@@ -312,15 +355,15 @@ impl Lytt {
         };
         let status_label = if status.connected_peers > 0 {
             if status.direct_peers > 0 {
-                "Connected · Direct P2P".to_string()
+                "Connected directly".to_string()
             } else {
-                "Connected · Atlify Relay".to_string()
+                "Connected through relay".to_string()
             }
         } else if !peers.is_empty() {
             if status.direct_only {
-                "Listening · Local only".to_string()
+                "Paired · Waiting on local network".to_string()
             } else {
-                "Waiting for phone".to_string()
+                "Paired · Phone offline".to_string()
             }
         } else {
             "Not paired".to_string()
@@ -330,7 +373,7 @@ impl Lytt {
         let ticket_copied = self.copied_key == Some("pair-ticket");
         let endpoint_for_copy = endpoint_id.clone();
 
-        section("Connected devices & apps", cx)
+        section("Phone connection", cx)
             .child(
                 h_flex()
                     .py_3()
@@ -358,7 +401,7 @@ impl Lytt {
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child("Share your library with your phone. Downloads stay on the device you choose."),
+                                            .child("The library, queue, likes and player controls sync when both devices are online."),
                                     ),
                             ),
                     )
@@ -366,19 +409,19 @@ impl Lytt {
                         h_flex()
                             .gap_2()
                             .flex_none()
-                            .when(ticket.is_none(), |btns| {
+                            .when(ticket.is_none() && (peers.is_empty() || self.advanced_connection), |btns| {
                                 btns.child(
-                                    Button::new("pair-qr-btn")
+                                    Button::new("pair-qr-btn").cursor_pointer()
                                         .primary()
                                         .small()
                                         .icon(icon(LyttIcon::QrCode))
-                                        .label("Pair phone")
+                                        .label(if peers.is_empty() {"Pair phone"} else {"Pair another phone"})
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.start_pairing(window, cx);
                                         })),
                                 )
-                                .child(
-                                    Button::new("paste-ticket-btn")
+                                .when(self.advanced_connection, |btns| btns.child(
+                                    Button::new("paste-ticket-btn").cursor_pointer()
                                         .small()
                                         .label("Paste ticket")
                                         .on_click(cx.listener(|_this, _, window, cx| {
@@ -399,11 +442,11 @@ impl Lytt {
                                                 },
                                             );
                                         })),
-                                )
+                                ))
                             })
                             .when(ticket.is_some(), |btns| {
                                 btns.child(
-                                    Button::new("cancel-qr-btn")
+                                    Button::new("cancel-qr-btn").cursor_pointer()
                                         .small()
                                         .label("Cancel QR")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -477,7 +520,7 @@ impl Lytt {
                                                 .child(ticket_str),
                                         )
                                         .child(
-                                            Button::new("copy-pair-ticket")
+                                            Button::new("copy-pair-ticket").cursor_pointer()
                                                 .ghost()
                                                 .xsmall()
                                                 .icon(icon(if ticket_copied {
@@ -499,13 +542,18 @@ impl Lytt {
                         ),
                 )
             })
-            .child(row(
-                "Local / direct only",
+            .child(Button::new("connection-options").cursor_pointer().ghost().small()
+                .icon(icon(if self.advanced_connection { LyttIcon::Down } else { LyttIcon::Right }))
+                .label("Manage connection").on_click(cx.listener(|this,_,_,cx| {
+                    this.advanced_connection = !this.advanced_connection;
+                    cx.notify();
+                })))
+            .when(self.advanced_connection, |group| group.child(row(
+                "Local network only",
                 "Disable relay servers and connect only directly over your local network.",
-                setting_switch("iroh-direct-only", cx)
-                    .checked(status.direct_only)
-                    .on_click(cx.listener(|this, on: &bool, window, cx| {
-                        this.toggle_direct_only(*on, window, cx);
+                setting_switch("iroh-direct-only", "Local network only", status.direct_only, cx)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_direct_only(!status.direct_only, window, cx);
                     }))
                     .into_any_element(),
                 false,
@@ -525,7 +573,7 @@ impl Lytt {
                             .child(endpoint_short),
                     )
                     .child(
-                        Button::new("copy-desktop-id")
+                        Button::new("copy-desktop-id").cursor_pointer()
                             .ghost()
                             .xsmall()
                             .icon(icon(if id_copied {
@@ -597,7 +645,7 @@ impl Lytt {
                     );
                 }
                 sec.child(list)
-            })
+            }))
             .into_any_element()
     }
 
@@ -711,6 +759,7 @@ impl Lytt {
                             .when(!tools.media_ready(), |buttons| {
                                 buttons.child(
                                     Button::new("setup-tools")
+                                        .cursor_pointer()
                                         .small()
                                         .primary()
                                         .label("Install what's missing")
@@ -723,6 +772,7 @@ impl Lytt {
                             .when(tools.ytdlp.is_some(), |buttons| {
                                 buttons.child(
                                     Button::new("update-ytdlp")
+                                        .cursor_pointer()
                                         .small()
                                         .label("Update yt-dlp")
                                         .tooltip("Do this if video downloads start failing")
@@ -784,6 +834,7 @@ impl Lytt {
                     )
                     .child(
                         Button::new("lytt-github")
+                            .cursor_pointer()
                             .ghost()
                             .xsmall()
                             .icon(icon(LyttIcon::GitHub))
@@ -807,6 +858,7 @@ impl Lytt {
                     )
                     .child(
                         Button::new("lytt-update")
+                            .cursor_pointer()
                             .small()
                             .label(label)
                             .disabled(busy)
@@ -846,7 +898,7 @@ fn segmented(cx: &App) -> Div {
 
 /// One choice in a [`segmented`] control: filled when chosen.
 fn segment(name: &'static str, chosen: bool) -> Button {
-    let button = Button::new(name).small().label(name);
+    let button = Button::new(name).cursor_pointer().small().label(name);
     if chosen { button } else { button.ghost() }
 }
 

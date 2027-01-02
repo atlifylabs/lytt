@@ -28,9 +28,9 @@ The installer above gets the published release. The screenshots and instructions
 ### One library, separate downloads
 
 1. **Add something you own.** On your computer choose **Music → Import files**. Lytt copies the audio and leaves the originals untouched. On Android, open Lytt and allow access to audio. Files in Music, Podcasts and Audiobooks can join the shared library. Either player works on its own.
-2. **Pair once.** On desktop choose **Settings → Devices → Pair phone**. On the phone open **Settings → Computer → Scan desktop QR**. Keep both players open for the first refresh. Each can browse what the other has, including tracks it hasn’t downloaded. Pair only with a device you trust.
+2. **Pair once.** On desktop choose **Settings → Devices → Phone → Pair phone**. On the phone open **Settings → Computer → Scan desktop QR**. Keep both players open for the first refresh. Each can browse what the other has, including tracks it hasn’t downloaded. Pair only with a device you trust.
 3. **Play or download.** Play streams a remote track on demand. On your phone, long-press the track or open **Now Playing** and choose **Download for offline** below the controls. On desktop, right-click the track or open **…** and choose **Download for offline**. The bar shows bytes received. Saving an existing track keeps its place in the list. A verified download stays on that device until you choose **Remove download**. Original phone files are separate. Closing a player can make its tracks unavailable until it reconnects.
-4. **Discover on desktop.** Expand **Sources** below **Discover** to browse your feeds. Collapse it again to keep the sidebar short. Follow RSS feeds or use yt-dlp for audio you have permission to download. While paired, the phone shows followed podcasts even before download. Tap **Download on computer** on an available episode to bring it into the shared library. The desktop sidebar separates **Music**, **Podcasts**, **Audiobooks** and **Playlists**. The **Transfers** view appears while a job is active or needs attention. Choose **Offline** in a listening section or the phone’s filter menu to see what’s saved here. Directly paired players share the queue, shuffle, repeat and likes. Playlist files stay local. Automatic phone transfers and playlist file exports are off.
+4. **Discover on desktop.** Expand **Sources** below **Discover** to browse your feeds. Collapse it again to keep the sidebar short. Follow RSS feeds or use yt-dlp for audio you have permission to download. While paired, the phone shows followed podcasts even before download. Tap **Download on computer** on an available episode to bring it into the shared library. Open **Discover → Downloads** for jobs in progress. The sidebar has **Music**, **Artists**, **Podcasts**, **Audiobooks**, **Playlists** and direct links to your playlists. Choose **Offline** in a listening section or the phone’s filter menu to see what’s saved here. Directly paired players share the queue, shuffle, repeat and likes. Playlist files stay local. Automatic phone transfers and playlist file exports are off.
 
 | What you see | What plays |
 | --- | --- |
@@ -40,29 +40,33 @@ The installer above gets the published release. The screenshots and instructions
 | From Heim | An approved backup, even if the original device is asleep. |
 | Phone offline, Computer offline or Heim offline | The entry stays visible. Reconnect a source to play it. |
 
-A seek requests the relevant part of the file. The player caches up to two 512 KiB parts plus decoder buffers. Streaming doesn’t turn on automatic downloads. The catalog uses audio content to recognize the same file on two devices.
+A seek requests the relevant part of the file. The player caches up to eight 512 KiB parts plus decoder buffers. Streaming doesn’t turn on automatic downloads. The catalog uses audio content to recognize the same file on two devices.
 
-On Android, **Settings → Stream on cellular** is off by default. Wi-Fi and Ethernet work without enabling it. A change of network can stop streaming at the next uncached part. The thin strip beneath the seek control shows the parts currently buffered, including gaps after a seek. A separate progress bar shows downloads. A full bar means verification is starting.
+On Android, **Settings → Stream on cellular** is off by default. Wi-Fi and Ethernet work without enabling it. A change of network can stop streaming at the next uncached part. The player shows which device you’ll hear and where it gets the audio. On the seek bar, solid ink marks what you’ve played. Gray on desktop or hatching on the phone marks cached audio. Gaps can appear after a seek. The bar estimates time from byte ranges, so variable bitrate files can be less precise. Offline downloads have their own progress bar and file check.
 
 ### Desktop controls
 
 The phone and Heim icons at the top left show connection status. Hover for details or select an icon to open its settings. A green dot means the connection is live.
 
-- **Search** in the middle of the title bar or **Ctrl+K** opens the full library. Type words from a title, artist, show, description, filename or playlist. Matching words are highlighted as you type. Use **↑ / ↓** to select a result and **Enter** to play it or open the playlist or show. **Esc** returns to the current page. Playing a search result keeps your queue.
-- **Right-click a track or choose …** to like it, add it to a playlist, play it next or play it last. Download and backup options depend on where the audio is available.
-- **Queue** beside the volume control or **Ctrl+5** opens the right panel. Drag tracks to reorder them. Hold near the top or bottom to scroll. **Next from** separates the rest of the list from your explicit choices. **Clear** keeps the current track and that list. Lytt remembers whether you left the queue open.
-- **Space** pauses or resumes playback. Use the ten-second buttons on either side of Play or **← / →** to jump, **Ctrl+← / →** to change tracks and **↑ / ↓** to adjust volume. Playback keys leave text entry alone. Press **F1** for all shortcuts.
+- **Search** in the middle of the title bar or **Ctrl+K** opens the full library. Type words from a title, artist, show, description, filename or playlist. Matching words are highlighted as you type. Use **↑ / ↓** to select a result and **Enter** to play it or open the playlist or show. **Esc** returns to the current page. Straight and curly apostrophes match. Playing a result keeps your manual picks ahead of **Next from Search**.
+- **Right-click a track or choose …** to like it, add it to a playlist, **Play next in queue**, **Play last in queue** or manage downloads. Open **Track details** to see the track’s sources. Click an artist’s name for their library page.
+- **Set category** changes where a track appears without moving files. Pick Music, Podcasts or Audiobooks for one track or for the artist’s current and future tracks. A track choice takes priority. **Reset** removes a choice.
+- **Queue** beside the volume control or **Ctrl+5** opens the right panel. Drag any row, including the current track, to reorder it. You can drop onto the first row. Hold near the top or bottom to scroll. **Next from** separates the rest of the list from your explicit choices. **Clear** keeps the current track and that list. Lytt remembers whether you left the queue open.
+- **Space** pauses or resumes playback. Use the ten-second buttons on either side of Play or **← / →** to jump, the double arrows or **Shift+← / →** for 30 seconds, **Ctrl+← / →** to change tracks and **↑ / ↓** to adjust volume. Playback keys leave text entry alone. Press **F1** for all shortcuts.
 
 | Desktop preview | Light | Dark |
 | --- | --- | --- |
 | Search | [Light](docs/search-light.png) | [Dark](docs/search-dark.png) |
 | Track options | [Light](docs/menu-light.png) | [Dark](docs/menu-dark.png) |
 | Queue | [Light](docs/queue-light.png) | [Dark](docs/queue-dark.png) |
+| Artist | [Light](docs/artist-light.png) | [Dark](docs/artist-dark.png) |
+| Categories | [Light](docs/category-light.png) | [Dark](docs/category-dark.png) |
+| Heim | [Light](docs/heim-light.png) | [Dark](docs/heim-dark.png) |
 | Discover | [Light](docs/discover-light.png) | [Dark](docs/discover-dark.png) |
 
 ### Storage on paired players
 
-Open **Settings → Storage** on either player. Each device owns its settings. When both players are connected directly, you can see both sets of choices. To let the other player edit them, enable **Allow computer changes** on the phone or **Allow phone changes** on the computer. Either permission can be turned off locally. Changes require a live connection. Heim does not forward storage commands.
+Open **Settings → Devices** on desktop or **Settings** on the phone. Choose the device whose downloads you want to manage. Each device owns its settings. When both players are connected directly, you can see both sets of choices. To let the other player edit them, enable **Allow computer changes** on the phone or **Allow phone changes** on the computer. Either permission can be turned off locally. Changes require a live connection. Heim does not forward storage commands.
 
 **Download automatically** starts off. While Lytt is open, it can save available tracks up to a limit you choose. The phone starts at 1 GB and counts Lytt downloads. It uses Wi-Fi or Ethernet for automatic downloads. Desktop starts at 4 GB and counts local library files. Choose a decimal MB or GB limit from the menu. Existing limits keep their original byte counts. Lowering a limit keeps existing files. You can still download a track manually. The player switches to a verified local copy without restarting the track.
 
@@ -72,7 +76,7 @@ To free space, open **…** on desktop. Lytt offers the computer or phone when a
 
 ### One player, two remotes
 
-Start on either device. Once the pair is connected and playing, choosing another track on either screen changes what plays on the current speaker. Pause, seek, skip, reorder the queue or switch on shuffle from either screen. **Play here** moves playback to the device in your hand at the current position. On the phone, open **Now Playing** to find it.
+Start on either device. Once the pair is connected and playing, choosing another track on either screen changes what plays on the current speaker. Pause, seek, skip, reorder the queue or switch on shuffle from either screen. To move the sound at the current position, select **Play here** in **Now Playing** on the phone or click the phone status under the track title on desktop.
 
 Fresh plays start music at zero. Podcasts and audiobooks resume where you left off. Heim can keep those positions and audio backups while a device sleeps. Live controls use the direct connection between Lytt players.
 
@@ -80,8 +84,11 @@ See [paired listening](docs/paired-listening.md) for reconnect rules, limits and
 
 | On the phone | Light | Dark |
 | --- | --- | --- |
+| Streaming from Heim | [Light](docs/heim-stream-light.png) | [Dark](docs/heim-stream-dark.png) |
 | Now Playing | [Light](docs/player-light.png) | [Dark](docs/player-dark.png) |
 | Shared queue | [Light](docs/phone-queue-light.png) | [Dark](docs/phone-queue-dark.png) |
+| Devices | [Light](docs/phone-settings-light.png) | [Dark](docs/phone-settings-dark.png) |
+| Heim | [Light](docs/phone-heim-light.png) | [Dark](docs/phone-heim-dark.png) |
 | Followed podcast | [Light](docs/available-light.png) | [Dark](docs/available-dark.png) |
 
 ## Heim (Home) preview
@@ -95,11 +102,11 @@ These permissions are independent. Choose either or both. You can request both a
 
 ### Lytt audio
 
-[Heim](https://github.com/atlifylabs/heim/tree/5bded9aa0fb352b098383c85baee8fd59f188466/clients) is optional. For a phone, open **Settings → Heim → Connect audio** in Lytt, review the request in Heim, then choose **Enable audio**. On desktop select **Lytt audio** when connecting the computer, approve on Android, then enable audio sync in **Lytt → Settings → Storage**. Progress and audio have separate permissions.
+[Heim](https://github.com/atlifylabs/heim/tree/main/clients) is optional. On Android, open **Settings → Heim → Connect audio** in Lytt and review the request in Heim. On Windows, select **Lytt audio** in **Heim → Connect apps** and approve on Android. Turn on **Audio access** in Lytt under **Settings → Heim** on Android or **Settings → Devices → Heim** on desktop. An approved player can stream existing backups even while the original device sleeps.
 
-Enabling audio allows streaming. To back up a single local track, press and hold it on the phone and choose **Back up to Heim**, or choose **… → Back up to Heim** on desktop. A backup includes embedded tags and artwork. Other approved players can stream it even while the original device is asleep.
+Check free space in Heim, then enable **Back up this computer** or **Back up this phone** once per device. Lytt automatically includes local audio, future imports and new downloads with their embedded tags and artwork. The phone shows an estimate and backs up on Wi-Fi or Ethernet. Turning the switch off keeps existing backups. Existing automatic backup preferences are preserved.
 
-For automatic backup, check available storage in Heim, then switch on **Back up all to Heim** in **Settings → Storage** on either player. Each device has its own switch. The phone shows a size estimate and backs up on Wi-Fi or Ethernet. Desktop includes downloads and imported files. Existing desktop installations with audio sync enabled keep their previous automatic backup behavior. New connections start with manual backup. Turning the switch off keeps existing backups.
+The count shows confirmed audio files in the last known Heim catalog. A second count on desktop shows how many local tracks have a confirmed copy. Identical audio can be shared by multiple players. Check Heim itself for disk usage.
 
 Files are limited to 8 GiB each. Old versions and interrupted uploads count against the home’s quota. Removing a local copy leaves Heim’s copy in place. The preview has no storage reclamation. Keep independent backups.
 

@@ -35,7 +35,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
-import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
@@ -62,6 +61,7 @@ import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -143,7 +143,7 @@ private sealed interface Screen {
     data object BookFilterSort : Screen
     data class GroupDetail(val kind: GroupKind, val title: String) : Screen
     data class PlaylistDetail(val name: String) : Screen
-    data class ConfirmAudio(val track: Track, val source: BackupSource?) : Screen
+    data class ConfirmAudio(val track: Track) : Screen
     data class TrackActions(val path: String, val queueIndex: Int? = null) : Screen
     data class PickPlaylist(val trackPaths: List<String>, val subtitle: String) : Screen
     data class AddTracksToPlaylist(val playlistName: String) : Screen
@@ -154,7 +154,7 @@ private sealed interface Screen {
     data object ConfirmClearQueue : Screen
     data object NeedWriteAccess : Screen
     data object Settings : Screen
-    data object Storage : Screen
+    data class Storage(val remote: Boolean) : Screen
     data object Heim : Screen
     data object DesktopSync : Screen
     data object ScanDesktopQr : Screen
@@ -252,18 +252,14 @@ fun MusicApp(
     // Full-screen push screens (zero dim scrims, zero floating modals, instant e-ink redraw).
     when (current) {
         is Screen.ConfirmAudio -> {
-            val source = current.source
             val track = current.track
             ConfirmScreen(
-                title = if (source == null) "Remove download?" else "Back up to Heim?",
-                message = if (source == null)
-                    "Remove this phone’s copy of “${track.title}”? It stays in your library. You’ll need a connection to play it again."
-                else "Save “${track.title}” with its tags and artwork on your home. The backup stays on Heim if you delete the phone copy.",
-                actionLabel = if (source == null) "Remove" else "Back up",
+                title = "Remove download?",
+                message = "Remove this phone’s copy of “${track.title}”? It stays in your library. You’ll need a connection to play it again.",
+                actionLabel = "Remove",
                 onBack = { pop() },
                 onConfirm = {
-                    if (source != null) SharedAudio.backup(app, source)
-                    else SharedAudio.changeDownload(app, track)
+                    SharedAudio.changeDownload(app, track)
                     pop()
                 },
             )
@@ -275,7 +271,7 @@ fun MusicApp(
             } else {
                 NowPlayingScreen(
                     playback = playback,
-                    onRemoveDownload = { push(Screen.ConfirmAudio(it, null)) },
+                    onRemoveDownload = { push(Screen.ConfirmAudio(it)) },
                     onBack = { pop() },
                     onOpenQueue = { push(Screen.Queue) },
                     onToggleListened = onToggleListened,
@@ -389,7 +385,7 @@ fun MusicApp(
             } else {
                 TrackActionsScreen(
                     track = track,
-                    onConfirmAudio = { push(Screen.ConfirmAudio(track, it)) },
+                    onConfirmAudio = { push(Screen.ConfirmAudio(track)) },
                     onBack = { pop() },
                     onPlayNext = if (qIdx == null) {
                         {
@@ -576,19 +572,19 @@ fun MusicApp(
                 onAppearanceChange = onAppearanceChange,
                 onOpenDesktopSync = { push(Screen.DesktopSync) },
                 onHome = { push(Screen.Heim) },
-                onStorage = { push(Screen.Storage) },
+                onStorage = { push(Screen.Storage(false)) },
                 canWriteFiles = canWriteFiles,
                 onOpenAllFilesSettings = onOpenAllFilesSettings,
                 onBack = { pop() },
             )
             return
         }
-        Screen.Storage -> {
-            StorageScreen(syncState.connectedCount > 0) { pop() }
+        is Screen.Storage -> {
+            StorageScreen(syncState.connectedCount > 0, current.remote) { pop() }
             return
         }
         Screen.Heim -> {
-            HeimScreen() { pop() }
+            HeimScreen(syncState.connectedCount > 0) { pop() }
             return
         }
         Screen.DesktopSync -> {
@@ -606,6 +602,7 @@ fun MusicApp(
                 onCancelPairing = onCancelPairing,
                 onCopyTicket = onCopyTicket,
                 onRevokePeer = onRevokePeer,
+                onDownloads = { push(Screen.Storage(true)) },
             )
             return
         }
@@ -1132,11 +1129,16 @@ private fun PodcastsTabScreen(
                     return
                 }
 
-                ScrollList(Modifier.weight(1f), episodesState) {
-                    if (!editing) itemsIndexed(available, key = { _, e -> e.id }) { _, entry ->
-                        PodcastListingRow(entry)
-                        DottedDivider()
+                // Keep playable episodes ahead of potentially hundreds of feed
+                // listings. A new first episode should be visible at the top.
+                var previousCount by remember { mutableIntStateOf(episodes.size) }
+                LaunchedEffect(episodes.size) {
+                    if (episodes.size > previousCount && episodesState.firstVisibleItemIndex <= episodes.size - previousCount) {
+                        episodesState.scrollToItem(0)
                     }
+                    previousCount = episodes.size
+                }
+                ScrollList(Modifier.weight(1f), episodesState) {
                     itemsIndexed(episodes, key = { _, t -> t.path }) { idx, track ->
                         if (editing) {
                             EditLibraryRow(
@@ -1153,6 +1155,15 @@ private fun PodcastsTabScreen(
                                 onLongClick = { onTrackActions(track) },
                             )
                         }
+                        DottedDivider()
+                    }
+                    if (episodes.isNotEmpty() && available.isNotEmpty()) item(key = "from-feeds") {
+                        TextMMD("From your feeds", Modifier.padding(horizontal = Gutter, vertical = 12.dp),
+                            style = MaterialTheme.typography.titleSmall)
+                        DottedDivider()
+                    }
+                    itemsIndexed(available, key = { _, e -> e.id }) { _, entry ->
+                        PodcastListingRow(entry)
                         DottedDivider()
                     }
                 }
@@ -1647,26 +1658,6 @@ private fun PlaylistDetailScreen(
 /* ---- Fixed-Height Rows (Follow the Lines: exact 72dp in all modes) --------- */
 
 @Composable
-private fun BackupAction(track: Track, onConfirm: (BackupSource) -> Unit) {
-    val sources by SharedAudio.sources.collectAsState()
-    val source = sources[track.path] ?: return
-    val revision by SharedAudio.revision.collectAsState()
-    val context = LocalContext.current
-    if (!remember(revision) { SharedAudio.enabled(context) }) return
-    val pending by SharedAudio.pending.collectAsState()
-    val busy = source.id in pending
-    val label = when {
-        source.backedUp -> "Backed up to Heim"
-        busy -> "Backing up…"
-        else -> "Back up to Heim"
-    }
-    ActionRow(if (source.backedUp) Icons.Filled.CheckCircle else Icons.Filled.Upload, label) {
-        if (!busy && !source.backedUp) onConfirm(source)
-    }
-    DottedDivider()
-}
-
-@Composable
 internal fun OfflineButton(track: Track, inPlayer: Boolean = false, onRemove: () -> Unit) {
     val copy = track.copyInfo ?: return
     val context = LocalContext.current
@@ -1681,7 +1672,7 @@ internal fun OfflineButton(track: Track, inPlayer: Boolean = false, onRemove: ()
         busy -> "Removing…"
         copy.downloaded -> "Remove download"
         !copy.available -> copy.label
-        else -> "Download for offline"
+        else -> if (inPlayer && PlaybackLink.remote.value != null) "Download to phone" else "Download for offline"
     }
     val action = {
         when {
@@ -2082,7 +2073,7 @@ private fun FilterSortScreen(
 @Composable
 private fun TrackActionsScreen(
     track: Track,
-    onConfirmAudio: (BackupSource?) -> Unit,
+    onConfirmAudio: () -> Unit,
     onBack: () -> Unit,
     onPlayNext: (() -> Unit)? = null,
     onAddToQueue: (() -> Unit)? = null,
@@ -2123,21 +2114,19 @@ private fun TrackActionsScreen(
                 DottedDivider()
             }
             if (track.copyInfo != null) {
-                OfflineButton(track, onRemove = { onConfirmAudio(null) })
+                OfflineButton(track, onRemove = onConfirmAudio)
                 DottedDivider()
-            } else {
-                BackupAction(track, onConfirmAudio)
             }
             if (onRemoveFromQueue != null) {
                 ActionRow(Icons.Filled.PlaylistRemove, "Remove from queue", onClick = onRemoveFromQueue)
                 DottedDivider()
             } else {
                 if (onPlayNext != null) {
-                    ActionRow(Icons.AutoMirrored.Filled.PlaylistPlay, "Play next in queue", onClick = onPlayNext)
+                    ActionRow(QueueNextIcon, "Play next in queue", onClick = onPlayNext)
                     DottedDivider()
                 }
                 if (onAddToQueue != null) {
-                    ActionRow(Icons.AutoMirrored.Filled.QueueMusic, "Play last in queue", onClick = onAddToQueue)
+                    ActionRow(QueueLastIcon, "Play last in queue", onClick = onAddToQueue)
                     DottedDivider()
                 }
             }
@@ -2408,16 +2397,11 @@ private fun SettingsScreen(
     onBack: () -> Unit,
 ) {
     val syncDetail = when {
-        !syncState.enabled -> "Off"
-        syncState.connectedCount > 0 -> {
-            val path = if (syncState.directPeers > 0) "Direct P2P" else "Relayed"
-            "Connected · $path"
-        }
-        syncState.directOnly -> "Listening · Local only"
-        syncState.running -> "Listening"
-        else -> "Starting…"
+        !syncState.enabled -> "Sync off"
+        syncState.connectedCount > 0 -> if (syncState.directPeers > 0) "Connected directly" else "Connected through relay"
+        syncState.peers.isNotEmpty() -> "Paired · Offline"
+        else -> "Pair a computer"
     }
-
     Column(Modifier.fillMaxSize().background(LocalEinkPalette.current.canvas)) {
         AppBar("Settings", onBack = onBack)
         Column(
@@ -2425,7 +2409,8 @@ private fun SettingsScreen(
                 .weight(1f)
                 .verticalScroll(rememberScrollState()),
         ) {
-            TextMMD("Connected devices & apps", modifier = Modifier.padding(Gutter), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            TextMMD("Devices", modifier = Modifier.padding(Gutter), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            SettingsNavRow(title = "This phone", detail = "Offline downloads and limit", onClick = onStorage)
             SettingsNavRow(
                 title = "Computer",
                 detail = syncDetail,
@@ -2437,7 +2422,6 @@ private fun SettingsScreen(
             val audioOn = remember(revision) { SharedAudio.enabled(context) }
             val active = listOfNotNull("Audio".takeIf { audioOn }, "Progress".takeIf { home.enabled })
             SettingsNavRow(title = "Heim", detail = active.joinToString(" · ").ifBlank { "Set up or manage sync" }, onClick = onHome)
-            SettingsNavRow(title = "Storage", detail = "Downloads, limits and backup", onClick = onStorage)
             var cellular by remember { mutableStateOf(AudioPolicy.cellular(context)) }
             SettingsSwitchRow("Stream on cellular", cellular) {
                 AudioPolicy.setCellular(context, it)
@@ -2460,7 +2444,7 @@ private fun SettingsScreen(
             }
             DottedDivider()
             SettingsNavRow(
-                title = "Storage access",
+                title = "File permissions",
                 detail = if (canWriteFiles) "All files allowed" else "Action needed",
                 onClick = onOpenAllFilesSettings,
             )
@@ -2489,7 +2473,9 @@ private fun DesktopSyncScreen(
     onCancelPairing: () -> Unit,
     onCopyTicket: (String) -> Unit,
     onRevokePeer: (String) -> Unit,
+    onDownloads: () -> Unit,
 ) {
+    var manage by remember { mutableStateOf(false) }
     val palette = LocalEinkPalette.current
     Column(Modifier.fillMaxSize().background(palette.canvas)) {
         AppBar("Computer", onBack = onBack)
@@ -2501,26 +2487,22 @@ private fun DesktopSyncScreen(
             SettingsSwitchRow("Desktop sync", state.enabled, onToggleSync)
 
             if (state.enabled) {
-                SettingsSwitchRow("Local / direct only", state.directOnly, onToggleDirectOnly)
+                if (state.connectedCount > 0) {
+                    SettingsNavRow("Offline downloads", "Manage downloads and the computer’s limit", onClick = onDownloads)
+                }
+                if (state.peers.isNotEmpty()) {
+                    SettingsNavRow(if (manage) "Hide connection options" else "Manage connection",
+                        if (state.connectedCount > 0) "Paired · Connected" else "Paired · Offline",
+                        onClick = { manage = !manage })
+                }
+                if (manage) SettingsSwitchRow("Local network only", state.directOnly, onToggleDirectOnly)
                 Column(
                     modifier = Modifier.fillMaxWidth().padding(Gutter),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    TextMMD(
-                        text = if (state.running) {
-                            if (state.connectedCount > 0) {
-                                val path = if (state.directPeers > 0) "Direct P2P" else "Relayed"
-                                "Connected · $path"
-                            } else if (state.directOnly) {
-                                "Listening · Local only"
-                            } else {
-                                "Listening"
-                            }
-                        } else {
-                            "Starting…"
-                        },
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
+                    if (state.peers.isEmpty() && state.pairingTicket == null) TextMMD(
+                        "On your computer, open Lytt → Settings → Devices → Phone. Choose Pair phone, then scan the code here.",
+                        style = MaterialTheme.typography.bodyMedium,
                     )
                     if (!state.statusNotice.isNullOrBlank()) {
                         TextMMD(
@@ -2561,24 +2543,14 @@ private fun DesktopSyncScreen(
                             }
                             SecondaryButton("Cancel", Modifier.weight(1f), onClick = onCancelPairing)
                         }
-                    } else {
+                    } else if (manage || state.peers.isEmpty()) {
                         PrimaryButton("Scan desktop QR", Modifier.fillMaxWidth(), onClick = onScanDesktopQr)
-                        SecondaryButton("Show phone ticket", Modifier.fillMaxWidth(), onClick = onBeginPairing)
+                        SecondaryButton("Pair with a code instead", Modifier.fillMaxWidth(), onClick = onBeginPairing)
                     }
                 }
 
-                SolidRule()
-                if (state.peers.isEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = Gutter, vertical = 16.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        TextMMD("Paired desktops", style = MaterialTheme.typography.titleMedium)
-                        TextMMD("None", style = MaterialTheme.typography.bodyMedium)
-                    }
-                } else {
+                if (manage && state.peers.isNotEmpty()) {
+                    SolidRule()
                     for (peer in state.peers) {
                         Row(
                             modifier = Modifier
@@ -2591,7 +2563,7 @@ private fun DesktopSyncScreen(
                                 TextMMD(peer.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
                                 TextMMD("${peer.endpointId.take(12)}…", style = MaterialTheme.typography.bodySmall)
                             }
-                            SecondaryButton("Revoke") { onRevokePeer(peer.endpointId) }
+                            SecondaryButton("Unlink") { onRevokePeer(peer.endpointId) }
                         }
                         DottedDivider()
                     }

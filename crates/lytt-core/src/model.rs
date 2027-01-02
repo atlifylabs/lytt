@@ -188,6 +188,8 @@ pub struct LibraryState {
     pub phone_position_ms: u64,
     pub audio_id: Option<String>,
     pub category: Option<u8>,
+    pub track_override: Option<u8>,
+    pub artist_override: Option<u8>,
     pub stored: bool,
     pub file_stamp: Option<String>,
 }
@@ -217,6 +219,15 @@ impl Episode {
 
     /// Same categories as the phone catalog and Heim manifests.
     pub fn audio_category(&self) -> u8 {
+        if let Some(category) = self.library.track_override.or(self.library.artist_override) {
+            return category;
+        }
+        self.source_category()
+    }
+
+    /// Preserve the imported value when caching a file, publishing its source
+    /// or creating a backup. User rules can be removed or edited later.
+    pub fn source_category(&self) -> u8 {
         if self.feed_kind == Some(FeedKind::Podcast) {
             return 1;
         }

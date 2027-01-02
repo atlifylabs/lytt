@@ -1913,13 +1913,32 @@ mod tests {
                 published: 1,
                 status: "available".into(),
             }]);
+            let stream = listening::StreamInfo {
+                id: id.clone(),
+                source: "heim".into(),
+                ranges: vec![(0, 258_000), (380_000, 730_000)],
+            };
+            let categories = std::collections::BTreeMap::from([(id.clone(), 1)]);
+            desktop.publish_categories(categories.clone());
+            desktop.publish_stream(Some(stream.clone()));
             let first = rt.block_on(phone.listening(0))?;
+            assert_eq!(first.categories, Some(categories));
+            assert_eq!(first.stream.as_ref().unwrap().ranges, stream.ranges);
             assert_eq!(first.queue, Some(queue.clone()));
             assert!(first.likes.unwrap()[id]);
             assert_eq!(first.episodes.unwrap()[0].id, other);
             assert_eq!(first.now, Some(playing.clone()));
             let next = rt.block_on(phone.listening(first.revision))?;
             assert!(next.queue.is_none() && next.likes.is_none() && next.episodes.is_none());
+            assert!(next.categories.is_none() && next.stream.is_some());
+            desktop.publish_categories(Default::default());
+            desktop.publish_stream(Some(listening::StreamInfo {
+                id: other.clone(),
+                ..stream
+            }));
+            let reset = rt.block_on(phone.listening(next.revision))?;
+            assert!(reset.categories.unwrap().is_empty());
+            assert!(reset.stream.is_none(), "Discard an old track's ranges");
             queue.manual = 2;
             queue.shuffle = false;
             queue.repeat = 0;

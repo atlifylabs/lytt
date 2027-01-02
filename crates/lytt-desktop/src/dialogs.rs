@@ -1,15 +1,12 @@
 //! Small shared dialogs.
 
 use std::cell::Cell;
-use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
-use lytt_core::{Engine, EpisodeId, PlaylistId};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Confirmation {
@@ -33,7 +30,7 @@ pub fn confirm(
     // The builder can run more than once, so it only clones what it needs.
     window.open_dialog(cx, move |dialog, _, cx| {
         let on_confirm = on_confirm.clone();
-        let button = Button::new("confirm-ok");
+        let button = Button::new("confirm-ok").cursor_pointer();
         let button = match action {
             Confirmation::Allow => button.primary().label("Allow"),
             Confirmation::Remove(label) => button.danger().label(label),
@@ -58,6 +55,7 @@ pub fn confirm(
                         .gap_2()
                         .child(
                             Button::new("confirm-cancel")
+                                .cursor_pointer()
                                 .label("Cancel")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
@@ -116,144 +114,24 @@ pub fn prompt_text(
                         .gap_2()
                         .child(
                             Button::new("prompt-cancel")
+                                .cursor_pointer()
                                 .label("Cancel")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
-                        .child(Button::new("prompt-ok").primary().label(action).on_click(
-                            move |_, window, cx| {
-                                let value = input_for_btn.read(cx).value().trim().to_string();
-                                if !value.is_empty() {
-                                    submit_for_btn(value, window, cx);
-                                    window.close_dialog(cx);
-                                }
-                            },
-                        )),
-                ),
-            )
-    });
-}
-
-/// Toggle which playlists contain `episode_id`, or create a new playlist.
-pub fn pick_playlists(
-    window: &mut Window,
-    cx: &mut App,
-    engine: Engine,
-    episode_id: EpisodeId,
-    episode_title: String,
-) {
-    let title: SharedString = episode_title.into();
-    let new_input = cx.new(|cx| InputState::new(window, cx).placeholder("New playlist name"));
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let playlists = engine.playlists();
-        let member_of: HashSet<PlaylistId> = engine
-            .playlists_for_episode(episode_id)
-            .into_iter()
-            .collect();
-        let theme = cx.theme();
-        let (radius, border, muted, primary, hover) = (
-            theme.radius,
-            theme.border,
-            theme.muted_foreground,
-            theme.primary,
-            theme.list_hover,
-        );
-        let mut rows = v_flex().gap_1();
-        for pl in playlists {
-            let pid = pl.id;
-            let checked = member_of.contains(&pid);
-            let eng = engine.clone();
-            rows = rows.child(
-                h_flex()
-                    .id(("pick-pl", pid as u64))
-                    .h_9()
-                    .px_2p5()
-                    .gap_2p5()
-                    .items_center()
-                    .rounded(radius)
-                    .border_1()
-                    .border_color(if checked { primary } else { border })
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .child(
-                        Icon::new(if checked {
-                            crate::icons::LyttIcon::Check
-                        } else {
-                            crate::icons::LyttIcon::Plus
-                        })
-                        .size_4()
-                        .text_color(if checked { primary } else { muted }),
-                    )
-                    .child(div().flex_1().truncate().text_sm().child(pl.name))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("{}", pl.track_count)),
-                    )
-                    .on_click(move |_, _, _| {
-                        if checked {
-                            eng.remove_from_playlist(pid, episode_id);
-                        } else {
-                            eng.add_to_playlist(pid, episode_id);
-                        }
-                    }),
-            );
-        }
-        let eng_create = engine.clone();
-        let input_create = new_input.clone();
-        dialog
-            .title("Add to playlist")
-            .w(px(420.))
-            .on_ok(|_, _, _| false)
-            .child(
-                v_flex()
-                    .gap_4()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .flex_none()
-                            .h_5()
-                            .truncate()
-                            .child(title.clone()),
-                    )
-                    .child(
-                        div()
-                            .id("pick-pl-list")
-                            .max_h(px(240.))
-                            .overflow_y_scrollbar()
-                            .child(rows),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(div().flex_1().child(Input::new(&new_input)))
-                            .child(
-                                Button::new("pick-pl-create")
-                                    .small()
-                                    .label("Create & add")
-                                    .on_click(move |_, window, cx| {
-                                        let name = input_create.read(cx).value().trim().to_string();
-                                        if !name.is_empty()
-                                            && let Some(pid) = eng_create.create_playlist(name)
-                                        {
-                                            eng_create.add_to_playlist(pid, episode_id);
-                                            input_create.update(cx, |s, cx| {
-                                                s.set_value(String::new(), window, cx);
-                                            });
-                                        }
-                                    }),
-                            ),
-                    )
-                    .child(
-                        h_flex().justify_end().child(
-                            Button::new("pick-pl-done")
+                        .child(
+                            Button::new("prompt-ok")
+                                .cursor_pointer()
                                 .primary()
-                                .label("Done")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                                .label(action)
+                                .on_click(move |_, window, cx| {
+                                    let value = input_for_btn.read(cx).value().trim().to_string();
+                                    if !value.is_empty() {
+                                        submit_for_btn(value, window, cx);
+                                        window.close_dialog(cx);
+                                    }
+                                }),
                         ),
-                    ),
+                ),
             )
     });
 }

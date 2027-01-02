@@ -149,6 +149,10 @@ pub struct LyttNode {
 
 #[export]
 impl LyttNode {
+    pub fn publish_stream(&self, json: String) {
+        self.node.publish_stream(serde_json::from_str(&json).ok());
+    }
+
     pub fn publish_playback(
         &self,
         id: String,
@@ -280,6 +284,16 @@ impl LyttNode {
             .insert(key, Arc::new(Mutex::new(reader)));
         Ok(key)
     }
+    pub fn track_source(&self, key: i64) -> String {
+        self.streams
+            .lock()
+            .unwrap()
+            .get(&key)
+            .cloned()
+            .map(|reader| reader.lock().unwrap().source().to_string())
+            .unwrap_or_default()
+    }
+
     pub fn read_track(&self, key: i64, position: i64, count: i32) -> Result<Vec<u8>, LyttFfiError> {
         let reader = self
             .streams

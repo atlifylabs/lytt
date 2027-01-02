@@ -31,6 +31,8 @@ pub const ROW_HEIGHT: f32 = 56.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
     Music,
+    Artists,
+    Artist(EpisodeId),
     Podcasts,
     Audiobooks,
     Playlists,
@@ -60,6 +62,7 @@ pub struct ProgressInfo {
 }
 
 pub struct Lytt {
+    pub(crate) advanced_connection: bool,
     pub(crate) settings_page: crate::settings::Page,
     pub(crate) sources_open: bool,
     pub(crate) storage: crate::storage::StorageView,
@@ -71,7 +74,6 @@ pub struct Lytt {
     pub(crate) seek: Entity<SliderState>,
     pub(crate) volume: Entity<SliderState>,
     pub(crate) imports: bool,
-    pub(crate) backing_up: std::collections::HashSet<EpisodeId>,
     pub(crate) downloading:
         std::collections::HashMap<EpisodeId, std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     pub(crate) audio_panel: Entity<atlify_gpui::home::HomePanel>,
@@ -158,11 +160,13 @@ impl Lytt {
         let audio_panel = cx.new(|cx| {
             atlify_gpui::home::HomePanel::new(
                 catalog.home.clone(),
-                "Stream and download from Heim. Use a track’s ••• menu for one backup, or enable Back up all to Heim in Storage.",
+                "Allow this computer to stream audio and back up downloads to Heim.",
                 move || {
                     let report = catalog.sync()?;
                     // A progress failure must leave audio available.
-                    if report.received > 0 && apply_home_positions(&audio_engine, &progress).is_err() {
+                    if report.received > 0
+                        && apply_home_positions(&audio_engine, &progress).is_err()
+                    {
                         log::warn!("New bookmarks will be retried on the next progress sync");
                     }
                     Ok(report)
@@ -339,9 +343,13 @@ impl Lytt {
         let home_panel = cx.new(|cx| {
             atlify_gpui::home::HomePanel::new(
                 home.clone(),
-                "Lytt progress lets this computer resume podcasts and audiobooks from the phone. It shares listening positions separately from audio files.",
+                "Resume podcasts and audiobooks even when your phone is offline.",
                 move || {
-                    let (report, _) = runtime.block_on(lytt_sync::heim::sync(&home, &Default::default(), false))?;
+                    let (report, _) = runtime.block_on(lytt_sync::heim::sync(
+                        &home,
+                        &Default::default(),
+                        false,
+                    ))?;
                     apply_home_positions(&checkpoints, &home)?;
                     Ok(report)
                 },
@@ -361,7 +369,6 @@ impl Lytt {
             dragging: false,
             imports: false,
             downloading: Default::default(),
-            backing_up: Default::default(),
             _player_tick: player_tick,
             settings: engine.settings(),
             device: engine.device_status(),
@@ -379,6 +386,7 @@ impl Lytt {
                 == Some("true"),
             engine,
             selection: Selection::Music,
+            advanced_connection: false,
             settings_page: crate::settings::Page::General,
             storage: Default::default(),
             episodes: Vec::new(),
@@ -460,6 +468,8 @@ impl Lytt {
                             self.selection,
                             Selection::Transfers
                                 | Selection::Music
+                                | Selection::Artists
+                                | Selection::Artist(_)
                                 | Selection::Podcasts
                                 | Selection::Audiobooks
                         ) =>
@@ -524,7 +534,11 @@ impl Lytt {
 
     pub(crate) fn reload_episodes(&mut self) {
         self.episodes = match self.selection {
-            Selection::Music | Selection::Podcasts | Selection::Audiobooks => self.library_items(),
+            Selection::Music
+            | Selection::Podcasts
+            | Selection::Audiobooks
+            | Selection::Artist(_)
+            | Selection::Artists => self.library_items(),
             Selection::Latest => self.engine.latest(200),
             Selection::Transfers => self
                 .engine
@@ -565,7 +579,8 @@ impl Lytt {
     /// Jump straight to a screen at start-up (see `LYTT_START` in main.rs).
     pub fn start_at(&mut self, start: &str, window: &mut Window, cx: &mut Context<Self>) {
         match start {
-            "phone" | "downloads" => self.select(Selection::Transfers, cx),
+            "phone" => self.preferences(crate::settings::Page::Phone, cx),
+            "downloads" => self.select(Selection::Transfers, cx),
             "podcasts" => self.select(Selection::Podcasts, cx),
             "audiobooks" => self.select(Selection::Audiobooks, cx),
             "playlists" => self.select(Selection::Playlists, cx),
@@ -599,7 +614,9 @@ impl Lytt {
         if let Selection::Feed(id) = self.selection {
             self.engine.mark_seen(id);
         }
-        if selection == Selection::Music && self.filter == Filter::InProgress {
+        if (selection == Selection::Music && self.filter == Filter::InProgress)
+            || matches!(selection, Selection::Artist(_) | Selection::Artists)
+        {
             self.filter = Filter::All;
         }
         self.selection = selection;

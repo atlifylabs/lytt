@@ -9,6 +9,50 @@ use rusqlite::{OptionalExtension, params};
 use std::{fs, io, path::Path, time::UNIX_EPOCH};
 use tempfile::NamedTempFile;
 
+pub fn artist_key(artist: &str) -> String {
+    let key = artist
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    match key.as_str() {
+        "unknown artist" | "unknown" | "various artists" | "library" | "<unknown>" => String::new(),
+        _ => key,
+    }
+}
+
+impl Store {
+    /// An explicit track choice wins over the artist default. Resetting either
+    /// layer reveals the original metadata without changing a file or feed.
+    pub fn set_category(&self, id: EpisodeId, artist: bool, category: Option<u8>) -> Result<()> {
+        ensure!(category.is_none_or(|v| v <= 2), "Unknown category");
+        if artist {
+            let track = self.episode(id)?.context("Unknown track")?;
+            let key = artist_key(track.by());
+            ensure!(!key.is_empty(), "Artist is unknown");
+            if let Some(kind) = category {
+                self.conn().execute(
+                    "INSERT INTO artist_categories VALUES(?1,?2)
+                    ON CONFLICT(artist) DO UPDATE SET category=excluded.category",
+                    params![key, kind],
+                )?;
+            } else {
+                self.conn()
+                    .execute("DELETE FROM artist_categories WHERE artist=?", [key])?;
+            }
+        } else {
+            ensure!(
+                self.conn().execute(
+                    "UPDATE episodes SET category_override=?1 WHERE id=?2",
+                    params![category, id]
+                )? == 1,
+                "Unknown track"
+            );
+        }
+        Ok(())
+    }
+}
+
 pub fn audio_ext(path: &Path) -> Option<&str> {
     let ext = path.extension()?.to_str()?;
     [
@@ -61,6 +105,20 @@ impl Store {
         Ok(q.query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
+    /// Count acknowledged audio manifests, never the number of messages
+    /// sent during an incremental sync. Count files shared by digest only once.
+    pub fn backup_counts(&self) -> Result<(usize, usize, usize)> {
+        Ok(self.conn().query_row(
+            "SELECT
+             (SELECT count(*) FROM audio_files WHERE confirmed=1),
+             count(*), count(*) FILTER(WHERE audio_id IN
+                (SELECT digest FROM audio_files WHERE confirmed=1))
+             FROM episodes WHERE local_path IS NOT NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    }
+
     pub fn download_counts(&self) -> Result<(usize, usize)> {
         Ok(self.conn().query_row("SELECT count(*) FILTER (WHERE state IN ('queued','downloading','processing')), count(*) FILTER (WHERE state='failed') FROM episodes",[], |r|Ok((r.get(0)?,r.get(1)?)))?)
     }
@@ -352,6 +410,46 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn classification_keeps_source_data_and_applies_to_future_tracks() -> Result<()> {
+        let db = Store::open_in_memory()?;
+        let t = TrackInfo {
+            title: "One",
+            artist: "Åsa  Nord",
+            secs: None,
+            size: 5,
+            digest: "one",
+            category: 0,
+        };
+        db.remember_backup(&t, b"first", None)?;
+        let first = db.library()?[0].id;
+        assert_eq!(db.backup_counts()?, (1, 0, 0));
+        db.set_category(first, true, Some(1))?;
+        db.remember_backup(
+            &TrackInfo {
+                digest: "two",
+                title: "Two",
+                artist: " åsa nord ",
+                ..t
+            },
+            b"second",
+            None,
+        )?;
+        let second = db.library()?[0].id;
+        assert_ne!(first, second);
+        assert!(db.library()?.iter().all(|e| e.audio_category() == 1));
+        db.set_category(second, false, Some(2))?;
+        db.set_category(first, true, None)?;
+        assert_eq!(db.episode(first)?.unwrap().audio_category(), 0);
+        assert_eq!(db.episode(second)?.unwrap().audio_category(), 2);
+        db.set_category(second, false, None)?;
+        assert_eq!(db.episode(second)?.unwrap().audio_category(), 0);
+        assert_eq!(db.backup_counts()?, (2, 0, 0));
+        assert!(db.set_category(first, false, Some(3)).is_err());
+        assert!(artist_key("  Unknown   Artist ").is_empty());
+        Ok(())
+    }
+
     #[test]
     fn restore_does_not_overwrite_or_create_a_phantom_download() -> Result<()> {
         let dir = tempfile::tempdir()?;

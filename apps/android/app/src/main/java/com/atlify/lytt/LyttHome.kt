@@ -71,7 +71,7 @@ internal object LyttHome {
                         if (store.receiveHome(result.getJSONObject(1))) LyttSyncService.homeUpdated()
                         val report = result.getJSONObject(0)
                         val more = report.getBoolean("more")
-                        message = if (more) "Catching up…" else "Stored " + report.getInt("sent") + " · Read " + report.getInt("received")
+                        message = if (more) "Catching up…" else "Up to date"
                         if (more) schedule(app, edited = true)
                     }
                 }

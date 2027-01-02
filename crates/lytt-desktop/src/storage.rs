@@ -10,7 +10,6 @@ use gpui_kit::component::{
     button::Button,
     menu::{DropdownMenu, PopupMenuItem},
     notification::{Notification, NotificationType},
-    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -22,6 +21,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(crate) struct StorageView {
+    counts: Option<(usize, usize, usize)>,
     mine: Option<StoragePlan>,
     pub phone: Option<StoragePlan>,
     last: Option<Instant>,
@@ -130,7 +130,7 @@ impl Lytt {
                 .retry
                 .is_none_or(|v| v.elapsed() > Duration::from_secs(90));
         cx.spawn_in(window, async move |this, cx| {
-            let (local, remote, candidate) = cx
+            let (local, remote, candidate, counts) = cx
                 .background_executor()
                 .spawn(async move {
                     let remote = connected
@@ -141,7 +141,8 @@ impl Lytt {
                         .as_ref()
                         .filter(|_| idle)
                         .and_then(|p| catalog.automatic_candidate(p).ok().flatten());
-                    (local, remote, candidate)
+                    let counts = catalog.engine.library_store().backup_counts().ok();
+                    (local, remote, candidate, counts)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -149,7 +150,20 @@ impl Lytt {
                 if version != this.storage.generation || this.sync_status.active_peer_id != peer {
                     return;
                 }
-                if this.storage.mine != local || this.storage.phone != remote {
+                let start_backup = local.as_ref().is_some_and(|next| next.backup_all)
+                    && this
+                        .storage
+                        .mine
+                        .as_ref()
+                        .is_some_and(|old| !old.backup_all);
+                if start_backup {
+                    this.audio_panel.update(cx, |panel, cx| panel.start(cx));
+                }
+                if this.storage.mine != local
+                    || this.storage.phone != remote
+                    || this.storage.counts != counts
+                {
+                    this.storage.counts = counts;
                     this.storage.mine = local;
                     this.storage.phone = remote;
                     cx.notify();
@@ -196,7 +210,14 @@ impl Lytt {
                 this.storage.last = None;
                 this.storage.retry = None;
                 match result {
-                    Ok(saved) if !remote => this.storage.mine = Some(saved),
+                    Ok(saved) if !remote => {
+                        if saved.backup_all
+                            && this.storage.mine.as_ref().is_none_or(|p| !p.backup_all)
+                        {
+                            this.audio_panel.update(cx, |panel, cx| panel.start(cx));
+                        }
+                        this.storage.mine = Some(saved);
+                    }
                     Ok(saved)
                         if this.sync_status.active_peer_id.as_ref() == Some(&saved.device) =>
                     {
@@ -258,129 +279,200 @@ impl Lytt {
         }
     }
 
-    pub(crate) fn render_storage(&self, cx: &Context<Self>) -> AnyElement {
-        let mut panel = v_flex().gap_5();
-        for (title, plan, remote) in [
-            ("This computer", self.storage.mine.as_ref(), false),
-            ("Phone", self.storage.phone.as_ref(), true),
+    pub(crate) fn heim_backups(&self, cx: &Context<Self>) -> AnyElement {
+        let enabled = self.player.catalog.home.enabled();
+        let status = match self.storage.counts {
+            Some((stored, local, covered)) if stored > 0 || enabled => {
+                let tracks = crate::format::count(stored, "track", "tracks");
+                let coverage = if local == 0 {
+                    String::new()
+                } else {
+                    format!(" · {covered} of {local} from this computer")
+                };
+                let suffix = if self.player.catalog.online() {
+                    ""
+                } else {
+                    " · Last known"
+                };
+                format!("{tracks} on Heim{coverage}{suffix}")
+            }
+            _ if !enabled => "Connect Heim to keep an encrypted copy of your library.".into(),
+            _ => "Checking audio backups…".into(),
+        };
+        let mut panel = section("Heim", cx).child(
+            div()
+                .pt_3()
+                .pb_1()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .child(status),
+        );
+        for (from, plan, remote) in [
+            ("Back up this computer", self.storage.mine.as_ref(), false),
+            ("Back up this phone", self.storage.phone.as_ref(), true),
         ] {
-            let mut group = section(title, cx);
             let Some(plan) = plan else {
-                panel = panel.child(
-                    group.child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if remote {
-                                "Connect the paired phone and open Lytt to see its settings."
-                            } else {
-                                "Reading settings…"
-                            }),
-                    ),
-                );
                 continue;
             };
-            let locked = self.storage.saving || (remote && !plan.manageable);
-            let switch = |id, on, edit: fn(&mut StoragePlan, bool)| {
-                if remote && !plan.manageable {
-                    return div()
-                        .text_sm()
-                        .child(if on { "On" } else { "Off" })
-                        .into_any_element();
-                }
-                let old = plan.clone();
-                setting_switch((id, usize::from(remote)), cx)
-                    .checked(on)
-                    .disabled(locked)
-                    .on_click(cx.listener(move |this, on: &bool, window, cx| {
-                        let mut next = old.clone();
-                        edit(&mut next, *on);
-                        this.change_plan(remote, &old, next, window, cx);
-                    }))
-                    .into_any_element()
-            };
-            if remote && !plan.manageable {
-                let hint = "Read only. Turn on Allow computer changes in Lytt → Settings → Storage on the phone.";
-                group = group.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(hint),
-                );
+            if !remote && !enabled && !plan.backup_all {
+                continue;
             }
             let old = plan.clone();
-            let weak = cx.weak_entity();
-            let choose = Button::new(("limit", usize::from(remote)))
-                .small()
-                .w(px(118.))
-                .label(limit(plan.limit_mib))
-                .icon(icon(I::Down))
-                .disabled(locked)
-                .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                    menu = menu.max_h(px(320.)).scrollable(true);
-                    for mb in LIMIT_MB {
-                        let key = quota_key(mb);
-                        let old = old.clone();
-                        let weak = weak.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(limit(key))
-                                .checked(old.limit_mib == key)
-                                .on_click(move |_, w, cx| {
-                                    let _ = weak.update(cx, |this, cx| {
-                                        let mut next = old.clone();
-                                        next.limit_mib = key;
-                                        this.change_plan(remote, &old, next, w, cx);
-                                    });
-                                }),
-                        );
-                    }
-                    menu
-                });
-            group = group
-                .child(row(
-                    "Download automatically",
-                    if remote {
-                        "Save tracks on Wi-Fi while Lytt is open on the phone."
-                    } else {
-                        "Save available tracks for offline playback while Lytt is open."
-                    },
-                    switch("auto-save", plan.automatic, |p, on| p.automatic = on),
+            let lock = remote && !old.manageable;
+            if lock {
+                let state = div()
+                    .text_sm()
+                    .child(if old.backup_all { "On" } else { "Off" });
+                panel = panel.child(row(
+                    from,
+                    "Read only. Turn on Allow computer changes in Lytt → Settings → This phone.",
+                    state.into_any_element(),
                     false,
                     cx,
-                ))
-                .child(row(
-                    "Download limit",
-                    if remote {
-                        "Counts Lytt downloads only. Lowering it keeps existing files."
-                    } else {
-                        "Counts local library files. Lowering it keeps existing files."
-                    },
-                    choose.into_any_element(),
-                    false,
-                    cx,
-                ))
-                .child(row(
-                    "Back up all to Heim",
-                    "Back up local files when Heim audio is enabled.",
-                    switch("auto-backup", plan.backup_all, |p, on| p.backup_all = on),
-                    false,
-                    cx,
-                ))
-                .when(
-                    !remote && (self.sync_status.active_peer_id.is_some() || plan.manageable),
-                    |group| {
-                        group.child(row(
-                            "Allow phone changes",
-                            "Let this paired phone edit storage settings on this computer.",
-                            switch("share-storage", plan.manageable, |p, on| p.manageable = on),
-                            false,
-                            cx,
-                        ))
-                    },
-                );
-            panel = panel.child(group);
+                ));
+                continue;
+            }
+            let detail = if remote {
+                "Phone audio backs up on Wi-Fi when the phone has audio access."
+            } else if !enabled {
+                "Waiting for audio access below."
+            } else {
+                "Automatically include imports and new downloads."
+            };
+            let control = setting_switch(
+                ("backup-source", usize::from(remote)),
+                from,
+                old.backup_all,
+                cx,
+            )
+            .disabled(self.storage.saving)
+            .on_click(cx.listener(move |this, _, w, cx| {
+                let mut next = old.clone();
+                next.backup_all = !old.backup_all;
+                this.change_plan(remote, &old, next, w, cx);
+            }));
+            panel = panel.child(row(from, detail, control.into_any_element(), false, cx));
         }
         panel.into_any_element()
+    }
+
+    pub(crate) fn render_storage(&self, remote: bool, cx: &Context<Self>) -> AnyElement {
+        let mut group = section("Offline listening", cx);
+        let Some(plan) = (if remote {
+            &self.storage.phone
+        } else {
+            &self.storage.mine
+        }) else {
+            return group
+                .child(
+                    div()
+                        .pt_2()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(if remote {
+                            "Waiting for storage settings from the phone…"
+                        } else {
+                            "Reading settings…"
+                        }),
+                )
+                .into_any_element();
+        };
+        let locked = self.storage.saving || (remote && !plan.manageable);
+        let switch = |id, on, edit: fn(&mut StoragePlan, bool)| {
+            if remote && !plan.manageable {
+                return div()
+                    .text_sm()
+                    .child(if on { "On" } else { "Off" })
+                    .into_any_element();
+            }
+            let old = plan.clone();
+            let label = if id == "auto-save" {
+                "Download automatically"
+            } else {
+                "Allow phone changes"
+            };
+            setting_switch((id, usize::from(remote)), label, on, cx)
+                .disabled(locked)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let mut next = old.clone();
+                    edit(&mut next, !on);
+                    this.change_plan(remote, &old, next, window, cx);
+                }))
+                .into_any_element()
+        };
+        if remote && !plan.manageable {
+            let hint = "Read only. Turn on Allow computer changes in Lytt → Settings → This phone.";
+            group = group.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(hint),
+            );
+        }
+        let old = plan.clone();
+        let weak = cx.weak_entity();
+        let choose = Button::new(("limit", usize::from(remote)))
+            .small()
+            .w(px(118.))
+            .label(limit(plan.limit_mib))
+            .icon(icon(I::Down))
+            .disabled(locked)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                menu = menu.max_h(px(320.)).scrollable(true);
+                for mb in LIMIT_MB {
+                    let key = quota_key(mb);
+                    let old = old.clone();
+                    let weak = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(limit(key))
+                            .checked(old.limit_mib == key)
+                            .on_click(move |_, w, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    let mut next = old.clone();
+                                    next.limit_mib = key;
+                                    this.change_plan(remote, &old, next, w, cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
+        group = group
+            .child(row(
+                "Download automatically",
+                if remote {
+                    "Save tracks on Wi-Fi while Lytt is open on the phone."
+                } else {
+                    "Save available tracks for offline playback while Lytt is open."
+                },
+                switch("auto-save", plan.automatic, |p, on| p.automatic = on),
+                false,
+                cx,
+            ))
+            .child(row(
+                "Download limit",
+                if remote {
+                    "Counts Lytt downloads only. Lowering it keeps existing files."
+                } else {
+                    "Counts local library files. Lowering it keeps existing files."
+                },
+                choose.into_any_element(),
+                false,
+                cx,
+            ))
+            .when(
+                !remote && (self.sync_status.active_peer_id.is_some() || plan.manageable),
+                |group| {
+                    group.child(row(
+                        "Allow phone changes",
+                        "Let this paired phone edit storage settings on this computer.",
+                        switch("share-storage", plan.manageable, |p, on| p.manageable = on),
+                        false,
+                        cx,
+                    ))
+                },
+            );
+        group.into_any_element()
     }
 }
 fn limit(key: u32) -> String {

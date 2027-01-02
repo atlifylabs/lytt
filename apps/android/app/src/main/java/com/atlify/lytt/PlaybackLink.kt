@@ -20,7 +20,21 @@ internal object PlaybackLink {
     private val transport = Mutex()
     val remote = MutableStateFlow<PlaybackState?>(null)
     val likes = MutableStateFlow<Set<String>>(emptySet())
+    val categories = MutableStateFlow<Map<String, Int>>(emptyMap())
+    private var categoriesLoaded = false
+
+    private fun categoryMap(map: JSONObject) = map.keys().asSequence()
+        .mapNotNull { id -> map.optInt(id, -1).takeIf { it in 0..2 }?.let { id to it } }.toMap()
+
+    fun categorize(library: List<Track>, choices: Map<String,Int> = categories.value): List<Track> {
+        if (choices.isEmpty()) return library
+        return library.map { t ->
+            val kind = choices[SharedAudio.idOf(t)] ?: return@map t
+            t.copy(isPodcast = kind == 1, isAudiobook = kind == 2)
+        }
+    }
     val episodes = MutableStateFlow<List<PodcastListing>>(emptyList())
+    private val requestedEpisodes = mutableMapOf<String, Long>()
     val transferring = MutableStateFlow(false)
     private var app: Context? = null
     private var tracks = emptyMap<String, Track>()
@@ -28,6 +42,7 @@ internal object PlaybackLink {
     private var token = 0L
     private var generation = 0L
     private var lastReply = 0L
+    private var awaitingComputerUntil = 0L
     @Volatile private var seen = 0L
     private var pending: PlaybackState? = null
     private var pendingSeek: Job? = null
@@ -41,6 +56,10 @@ internal object PlaybackLink {
         app = context.applicationContext
         tracks = library.mapNotNull { t -> SharedAudio.idOf(t)?.let { it to t } }.toMap()
         val prefs = preferences(context)
+        if (!categoriesLoaded) {
+            categoriesLoaded = true
+            categories.value = runCatching { categoryMap(JSONObject(prefs.getString("categories", "{}") ?: "{}")) }.getOrDefault(emptyMap())
+        }
         localLikes = prefs.getStringSet("local-likes", emptySet()).orEmpty().toSet()
         val identified = tracks.filterValues { it.path in localLikes }
         if (identified.isNotEmpty()) {
@@ -180,8 +199,24 @@ internal object PlaybackLink {
         val context = app ?: return false
         val player = remote.value
         if (player == null && kind != "episode") return false
-        if (transferring.value) return true
-        if (kind != "seek") pendingSeek?.cancel()
+        if (transferring.value || SystemClock.elapsedRealtime() < awaitingComputerUntil) return true
+        // A pause or handoff just after a drag must use the new position.
+        // Dispatch it first on the same ordered connection. Track changes
+        // discard a delayed seek addressed to the previous session.
+        if (kind != "seek" && kind != "episode" && pendingSeek?.isActive == true) {
+            pendingSeek?.cancel()
+            pendingSeek = null
+            if (kind == "play" || kind == "pause" || kind == "take") {
+                send("seek", player?.positionMs ?: 0L)
+            }
+        }
+        if (kind == "play" || kind == "pause") {
+            remote.value = player?.copy(isPlaying = kind == "play")
+        }
+        if (kind == "episode") {
+            requestedEpisodes[id] = SystemClock.elapsedRealtime()
+            episodes.value = episodes.value.map { if (it.id == id) it.copy(status = "queued") else it }
+        }
         val target = endpoint
         val track = player?.currentTrack
         if (kind == "take") {
@@ -194,6 +229,7 @@ internal object PlaybackLink {
         val cmd = JSONObject().put("kind", kind).put("token", token).put("id", id)
             .put("position", position.coerceAtLeast(0L)).put("queue", queue)
         generation++
+        writesInFlight++
         worker.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 val result = transport.withLock {
@@ -206,17 +242,25 @@ internal object PlaybackLink {
                     if (kind == "take" && player != null && track != null) {
                         val state = JSONObject(result)
                         check(state.getString("id") == SharedAudio.idOf(track))
-                        remote.value = null
                         PlaybackController.playShared(context, player, state.getLong("position_ms"))
+                        remote.value = null
                     } else if (kind == "episode") {
-                        episodes.value = episodes.value.map { if (it.id == id) it.copy(status = "queued") else it }
                         SharedAudio.refresh()
                     }
                 }
             } catch (e: Exception) {
+                if (kind == "episode") withContext(Dispatchers.Main) {
+                    requestedEpisodes.remove(id)
+                    episodes.value = episodes.value.map { if (it.id == id) it.copy(status = "failed") else it }
+                }
                 SharedAudio.notify(context, "Couldn’t reach the current player. Check your computer and try again.")
             } finally {
-                withContext(Dispatchers.Main) { transferring.value = false; seen = 0; generation++ }
+                withContext(Dispatchers.Main) {
+                    writesInFlight--
+                    if (kind == "take") transferring.value = false
+                    seen = 0
+                    generation++
+                }
             }
         }
         return true
@@ -226,10 +270,14 @@ internal object PlaybackLink {
         (track.copyInfo?.available == true && AudioPolicy.canStream(context))
 
     fun disconnect() {
+        pendingSeek?.cancel()
+        pendingSeek = null
         generation++
         remote.value = null
         endpoint = ""
+        awaitingComputerUntil = 0L
         token = 0
+        requestedEpisodes.clear()
         episodes.value = emptyList()
         seen = 0
     }
@@ -249,22 +297,45 @@ internal object PlaybackLink {
                 if (SystemClock.elapsedRealtime() - lastReply > 5000L) disconnect()
                 return@withContext
             }
+            if (pendingSeek?.isActive == true) return@withContext
             lastReply = SystemClock.elapsedRealtime()
+            if (snapshot.isNull("now") && lastReply < awaitingComputerUntil) return@withContext
+            awaitingComputerUntil = 0L
             endpoint = if (connected) snapshot.optString("peer") else ""
             token = snapshot.optLong("token")
+            if (requestedEpisodes.any { lastReply - it.value >= 10_000L } && snapshot.isNull("episodes")) {
+                requestedEpisodes.entries.removeAll { lastReply - it.value >= 10_000L }
+                seen = 0L
+                return@withContext
+            }
             val revision = snapshot.getLong("revision")
             val changed = seen != revision
-            if (pendingSeek?.isActive == true) return@withContext
             if (changed && snapshot.isNull("likes")) return@withContext
             seen = revision
+            snapshot.optJSONObject("categories")?.let { map ->
+                val next = categoryMap(map)
+                if (categories.value != next) {
+                    categoriesLoaded = true
+                    categories.value = next
+                    preferences(context).edit().putString("categories", map.toString()).apply()
+                }
+            }
             snapshot.optJSONObject("likes")?.let { map ->
                 likes.value = map.keys().asSequence().filter { map.optBoolean(it) }.toSet() + localLikes
             }
             snapshot.optJSONArray("episodes")?.let { list ->
                 episodes.value = if (!connected) emptyList() else List(list.length()) { i ->
                     val e = list.getJSONObject(i)
-                    PodcastListing(e.getString("id"), e.getString("title"), e.getString("show"), e.getString("status"))
+                    val id = e.getString("id")
+                    val status = e.getString("status")
+                    val request = requestedEpisodes[id]
+                    val awaiting = request != null && status == "available" && lastReply - request < 10_000L
+                    if (request != null && !awaiting && (status == "available" || status == "failed")) {
+                        requestedEpisodes.remove(id)
+                    }
+                    PodcastListing(id, e.getString("title"), e.getString("show"), if (awaiting) "queued" else status)
                 }
+                if (requestedEpisodes.keys.retainAll(episodes.value.map { it.id }.toSet())) SharedAudio.refresh()
             }
             val local = PlaybackController.state.value
             val data = snapshot.optJSONObject("queue")
@@ -276,7 +347,14 @@ internal object PlaybackLink {
                 val previous = remote.value
                 val base = if (!changed && previous?.currentTrack?.path == track.path) previous
                     else decode(lineup, track, PlaybackState())
+                val stream = snapshot.optJSONObject("stream")
+                val spans = stream?.optJSONArray("ranges")
+                val buffered = if (spans == null) emptyList() else List(spans.length()) { i ->
+                    val pair = spans.getJSONArray(i)
+                    pair.getInt(0) / 1_000_000f to pair.getInt(1) / 1_000_000f
+                }
                 remote.value = base.copy(isPlaying = now.getBoolean("playing"),
+                    streamSource = stream?.optString("source").orEmpty(), buffered = buffered,
                     positionMs = now.getLong("position_ms"), durationMs = now.getLong("duration_ms"))
             } else {
                 val wasRemote = remote.value != null
@@ -303,6 +381,13 @@ internal object PlaybackLink {
         val state = PlaybackController.state.value
         val id = state.currentTrack?.let { SharedAudio.idOf(it) }.orEmpty()
         val pos = if (state.isPlaying) PlaybackController.currentPositionMs() else state.positionMs
+        val window = SharedAudio.buffer.value?.takeIf { it.id == id }
+        val spans = JSONArray()
+        window?.ranges()?.forEach { (a, b) ->
+            spans.put(JSONArray().put((a * 1_000_000).toInt()).put((b * 1_000_000).toInt()))
+        }
+        node.publishStream(if (id.isEmpty()) "" else JSONObject().put("id", id)
+            .put("source", window?.source ?: "local").put("ranges", spans).toString())
         if (node.publishPlayback(id, pos, state.durationMs, state.isPlaying)) PlaybackController.releaseOutput()
     }
 
@@ -313,7 +398,13 @@ internal object PlaybackLink {
         if (remote.value != null || current.currentTrack == null) return false
         generation++
         when (cmd.getString("kind")) {
-            "take" -> PlaybackController.releaseOutput()
+            "take" -> {
+                // The computer starts after we release the output and reply.
+                // Keep Now Playing mounted during that round trip.
+                awaitingComputerUntil = SystemClock.elapsedRealtime() + 2_500L
+                remote.value = current.copy(isPlaying = false, streamSource = "", buffered = emptyList())
+                PlaybackController.releaseOutput()
+            }
             "pause" -> if (current.isPlaying) service.togglePlayPause()
             "play" -> if (!current.isPlaying) service.togglePlayPause()
             "seek" -> service.seekTo(cmd.getLong("position"))

@@ -27,6 +27,7 @@ struct Playback {
     ready: bool,
     complete: bool,
     failed: bool,
+    window: Option<(atlify_heim::files::BufferedRanges, u64)>,
     source: Option<Location>,
 }
 type Shared = Arc<Mutex<Playback>>;
@@ -54,7 +55,9 @@ impl Read for PlaybackInput {
             && local.seek(SeekFrom::Start(cursor)).is_ok()
         {
             self.bytes = Box::new(local);
-            self.state.lock().unwrap().source = Some(Location::Local);
+            let mut s = self.state.lock().unwrap();
+            s.source = Some(Location::Local);
+            s.window = None;
         }
         let result = self.bytes.read(buf);
         if result
@@ -100,6 +103,7 @@ fn play(track: Track, state: &Shared) -> Result<()> {
     {
         let mut s = state.lock().unwrap();
         s.source = Some(track.source);
+        s.window = track.buffered.map(|ranges| (ranges, track.size));
         if let Some(d) = decoder.total_duration() {
             s.total = d.as_millis() as u64;
         }
@@ -126,7 +130,10 @@ fn play(track: Track, state: &Shared) -> Result<()> {
                 let submitted = decoded * 1000 / (rate as u64 * channels as u64);
                 let ahead = (sink.len() as u64) * 100;
                 let elapsed = sink.get_pos().as_millis() as u64;
-                s.pos = base + submitted.saturating_sub(ahead) + elapsed.min(100);
+                // The sink can finish a block between len() and get_pos().
+                // Reset the floor only on an intentional seek or a new track.
+                let estimate = base + submitted.saturating_sub(ahead) + elapsed.min(100);
+                s.pos = s.pos.max(estimate.min(base + submitted));
                 s.ready = !sink.empty();
                 if eof && sink.empty() {
                     ensure!(
@@ -146,6 +153,10 @@ fn play(track: Track, state: &Shared) -> Result<()> {
                 Ok(()) => base = to,
                 Err(_) if first => base = 0,
                 Err(_) => anyhow::bail!("seek failed"),
+            }
+            let mut state = state.lock().unwrap();
+            if state.seek.is_none() {
+                state.pos = base;
             }
             first = false;
             decoded = 0;
@@ -184,6 +195,60 @@ pub struct View {
     pub pos: u64,
     pub total: u64,
     pub source: Option<Location>,
+    pub buffered: Vec<(u32, u32)>,
+}
+
+// Save the boundary along with IDs. Unpaired imports can have no audio digest
+// yet, so restoring the network lineup alone loses the local context.
+#[derive(serde::Deserialize, serde::Serialize, Default)]
+struct SavedQueue {
+    items: Vec<EpisodeId>,
+    manual: usize,
+    name: String,
+    original: Vec<EpisodeId>,
+    shuffle: bool,
+    repeat: u8,
+}
+impl SavedQueue {
+    fn read(value: &str) -> Self {
+        serde_json::from_str(value).unwrap_or_else(|_| {
+            let items: Vec<EpisodeId> = serde_json::from_str(value).unwrap_or_default();
+            Self {
+                manual: items.len(),
+                items,
+                ..Self::default()
+            }
+        })
+    }
+    fn prune(&mut self, live: &std::collections::HashSet<EpisodeId>) {
+        self.manual = self
+            .items
+            .iter()
+            .take(self.manual)
+            .filter(|id| live.contains(id))
+            .count();
+        self.items.retain(|id| live.contains(id));
+        self.original.retain(|id| live.contains(id));
+    }
+}
+
+/// The player RPC carries absolute positions. Keep commands in UI order and
+/// invalidate clock snapshots that were requested before a more recent edit.
+#[derive(Default)]
+struct TransportClock {
+    sent: u64,
+    acknowledged: Arc<std::sync::atomic::AtomicU64>,
+}
+impl TransportClock {
+    fn settled(&self) -> Option<u64> {
+        (self.acknowledged.load(std::sync::atomic::Ordering::Acquire) == self.sent)
+            .then_some(self.sent)
+    }
+}
+struct RemoteCommand {
+    sequence: u64,
+    peer: String,
+    action: Control,
 }
 
 pub struct Player {
@@ -198,7 +263,8 @@ pub struct Player {
     original: Vec<EpisodeId>,
     pub remote: Option<(String, u64)>,
     pub failed_command: Arc<std::sync::atomic::AtomicBool>,
-    serial: Arc<tokio::sync::Mutex<()>>,
+    transport: tokio::sync::mpsc::Sender<RemoteCommand>,
+    clock: TransportClock,
     pub volume: f32,
     pub view: View,
     active: Option<Shared>,
@@ -215,32 +281,52 @@ impl Player {
             .unwrap_or(75)
             .min(100) as f32
             / 100.;
-        let mut queue: Vec<EpisodeId> = db
+        let mut saved = db
             .note("queue")
             .ok()
             .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .map(|value| SavedQueue::read(&value))
             .unwrap_or_default();
-        if !queue.is_empty()
+        if !saved.items.is_empty()
             && let Ok(library) = db.library()
         {
-            let live: std::collections::HashSet<_> = library.into_iter().map(|e| e.id).collect();
-            queue.retain(|id| live.contains(id));
+            saved.prune(&library.into_iter().map(|e| e.id).collect());
         }
+        let (transport, mut commands) = tokio::sync::mpsc::channel::<RemoteCommand>(12);
+        let failed_command = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let warn = failed_command.clone();
+        let clock = TransportClock::default();
+        let ack = clock.acknowledged.clone();
+        let node = catalog.node.clone();
+        catalog.rt.spawn(async move {
+            while let Some(command) = commands.recv().await {
+                let mut last = command.sequence;
+                if node.command(&command.peer, command.action).await.is_err() {
+                    // The session may have changed. Never replay a backlog
+                    // against a new track after a timeout.
+                    while let Ok(stale) = commands.try_recv() {
+                        last = stale.sequence;
+                    }
+                    warn.store(true, std::sync::atomic::Ordering::Release);
+                }
+                ack.store(last, std::sync::atomic::Ordering::Release);
+            }
+        });
         Self {
             catalog,
             current: None,
-            manual: queue.len(),
-            queue,
+            manual: saved.manual.min(saved.items.len()),
+            queue: saved.items,
             volume,
-            repeat: 0,
-            shuffle: false,
-            name: String::new(),
+            repeat: saved.repeat.min(2),
+            shuffle: saved.shuffle,
+            name: saved.name,
             dirty: false,
-            original: vec![],
+            original: saved.original,
             remote: None,
-            failed_command: Default::default(),
-            serial: Default::default(),
+            failed_command,
+            transport,
+            clock,
             view: Default::default(),
             active: None,
             saved: Instant::now(),
@@ -250,7 +336,14 @@ impl Player {
         self.current.as_ref().map(|e| e.id)
     }
     fn remember_queue(&self) {
-        if let Ok(q) = serde_json::to_string(&self.queue) {
+        if let Ok(q) = serde_json::to_string(&SavedQueue {
+            items: self.queue.clone(),
+            manual: self.manual,
+            name: self.name.clone(),
+            original: self.original.clone(),
+            shuffle: self.shuffle,
+            repeat: self.repeat,
+        }) {
             let _ = self.catalog.engine.library_store().set_note("queue", &q);
         }
     }
@@ -315,15 +408,23 @@ impl Player {
                 .collect::<Vec<_>>()
         };
         let queue = ids(&q.items);
-        if queue != self.queue {
+        let manual = ids(&q.items[..q.manual.min(q.items.len())]).len();
+        let original = ids(&q.original);
+        if queue != self.queue
+            || manual != self.manual
+            || original != self.original
+            || q.shuffle != self.shuffle
+            || q.repeat != self.repeat
+            || q.name != self.name
+        {
             self.queue = queue;
+            self.manual = manual;
+            self.original = original;
+            self.name.clone_from(&q.name);
+            self.shuffle = q.shuffle;
+            self.repeat = q.repeat;
             self.remember_queue();
         }
-        self.manual = ids(&q.items[..q.manual]).len();
-        self.original = ids(&q.original);
-        self.name = q.name.clone();
-        self.shuffle = q.shuffle;
-        self.repeat = q.repeat;
     }
     pub fn mirror(&mut self, peer: String, token: u64, now: &lytt_sync::Playing, track: Episode) {
         if self.active.is_some() {
@@ -367,16 +468,31 @@ impl Player {
             cmd.id = digest;
             cmd.queue = self.lineup();
         }
-        let node = self.catalog.node.clone();
-        let warn = self.failed_command.clone();
-        let serial = self.serial.clone();
-        self.catalog.rt.spawn(async move {
-            let _lock = serial.lock().await;
-            if node.command(&peer, cmd).await.is_err() {
-                warn.store(true, std::sync::atomic::Ordering::Release);
+        let sequence = self.clock.sent.wrapping_add(1);
+        if self
+            .transport
+            .try_send(RemoteCommand {
+                peer,
+                action: cmd,
+                sequence,
+            })
+            .is_ok()
+        {
+            self.clock.sent = sequence;
+            match kind {
+                "seek" => self.view.pos = position,
+                "play" => self.view.paused = false,
+                "pause" => self.view.paused = true,
+                _ => {}
             }
-        });
+        } else {
+            self.failed_command
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         true
+    }
+    pub fn settled_sequence(&self) -> Option<u64> {
+        self.clock.settled()
     }
     pub fn cycle_repeat(&mut self) {
         self.repeat = (self.repeat + 1) % 3;
@@ -450,7 +566,8 @@ impl Player {
     }
     pub fn continue_at(&mut self, id: EpisodeId, position: u64) {
         if !self.queue.contains(&id) {
-            self.queue.push(id);
+            self.queue.insert(self.manual, id);
+            self.manual += 1;
             self.persist();
         }
         self.remote = None;
@@ -538,7 +655,10 @@ impl Player {
             && let Some(path) = &e.local_path
             && path.is_file()
         {
-            state.lock().unwrap().promote = Some(path.clone());
+            let mut state = state.lock().unwrap();
+            state.promote = Some(path.clone());
+            state.window = None;
+            state.source = Some(Location::Local);
             self.current = Some(e);
         }
     }
@@ -562,10 +682,21 @@ impl Player {
         self.persist();
     }
     pub fn reorder(&mut self, id: EpisodeId, target: EpisodeId) {
-        if self.id() == Some(id) || self.id() == Some(target) {
-            return;
-        }
+        let old = self.manual;
+        let from_manual = self.queue[..old].contains(&id);
+        let to_manual = self.queue[..old].contains(&target);
         if reorder(&mut self.queue, id, target) {
+            // Playback is anchored by ID. A move across the divider changes
+            // the manual count but can never leave the active track in Next.
+            self.manual = boundary(old, from_manual, to_manual, self.split());
+            if self.shuffle {
+                let context = &self.queue[self.manual..];
+                let remaining: std::collections::HashSet<_> = context.iter().copied().collect();
+                self.original.retain(|k| remaining.contains(k));
+                if remaining.contains(&id) && !self.original.contains(&id) {
+                    self.original.push(id);
+                }
+            }
             self.persist();
         }
     }
@@ -656,14 +787,17 @@ impl Player {
         }
     }
     pub fn skip_ten(&mut self, forward: bool) {
+        self.jump(forward, 10_000)
+    }
+    pub fn jump(&mut self, forward: bool, delta: u64) {
         let v = &self.view;
         if v.total == 0 || v.error {
             return;
         }
         let pos = if forward {
-            v.pos.saturating_add(10_000).min(v.total.saturating_sub(1))
+            v.pos.saturating_add(delta).min(v.total.saturating_sub(1))
         } else {
-            v.pos.saturating_sub(10_000)
+            v.pos.saturating_sub(delta)
         };
         self.seek(pos);
     }
@@ -710,8 +844,23 @@ impl Player {
             self.step(1, true);
             return true;
         }
+        let buffered = s
+            .window
+            .as_ref()
+            .map(|(ranges, size)| {
+                let scale = |n: u64| ((n * 1_000_000) / size) as u32;
+                ranges
+                    .snapshot()
+                    .into_iter()
+                    .map(|r| (scale(r.start), scale(r.end)))
+                    .collect()
+            })
+            .unwrap_or_default();
         if self.view.error
             || (s.paused
+                && self.view.buffered == buffered
+                && self.view.source == s.source
+                && self.view.buffering != s.ready
                 && self.view.paused
                 && !s.failed
                 && self.view.pos == s.pos
@@ -726,6 +875,7 @@ impl Player {
             pos: s.pos,
             total: s.total,
             source: s.source,
+            buffered,
         };
         let save = s.failed || (s.ready && self.saved.elapsed() > Duration::from_secs(5));
         drop(s);
@@ -795,6 +945,10 @@ mod tests {
 }
 
 // Resolve both IDs on drop. The queue may change while a row is in flight.
+fn boundary(old: usize, from_manual: bool, to_manual: bool, split: usize) -> usize {
+    (old + usize::from(to_manual) - usize::from(from_manual)).max(split)
+}
+
 fn reorder(queue: &mut Vec<EpisodeId>, id: EpisodeId, target: EpisodeId) -> bool {
     let index = |id| queue.iter().position(|q| *q == id);
     let (Some(from), Some(to)) = (index(id), index(target)) else {
@@ -810,7 +964,54 @@ fn reorder(queue: &mut Vec<EpisodeId>, id: EpisodeId, target: EpisodeId) -> bool
 
 #[cfg(test)]
 mod queue_tests {
+    #[test]
+    fn old_snapshots_cannot_undo_a_rapid_seek_and_pause() {
+        let mut clock = super::TransportClock::default();
+        let snapshot = clock.settled();
+        clock.sent += 2;
+        clock
+            .acknowledged
+            .store(1, std::sync::atomic::Ordering::Release);
+        assert_eq!(clock.settled(), None);
+        clock
+            .acknowledged
+            .store(2, std::sync::atomic::Ordering::Release);
+        assert_eq!(clock.settled(), Some(2));
+        assert_ne!(snapshot, clock.settled());
+    }
+
+    #[test]
+    fn restore_keeps_context_when_a_manual_track_disappears() {
+        let mut q = super::SavedQueue::read("[3,4,5,6]");
+        assert_eq!(q.manual, 4);
+        q.manual = 2;
+        q.name = "Music".into();
+        q.original = vec![6, 5];
+        q.shuffle = true;
+        q.repeat = 1;
+        let mut q = super::SavedQueue::read(&serde_json::to_string(&q).unwrap());
+        q.prune(&[4, 5, 6].into_iter().collect());
+        assert_eq!(
+            (q.manual, q.items, q.original),
+            (1, vec![4, 5, 6], vec![6, 5])
+        );
+        assert!(q.shuffle && q.repeat == 1 && q.name == "Music");
+    }
+
     use super::reorder;
+    #[test]
+    fn moving_across_sections_keeps_the_playing_row_and_first_drop_target() {
+        let mut queue = vec![7, 8, 9, 10];
+        assert!(reorder(&mut queue, 10, 7));
+        assert_eq!(queue, [10, 7, 8, 9]);
+        assert_eq!(super::boundary(1, false, true, 2), 2);
+        assert!(reorder(&mut queue, 7, 9));
+        assert_eq!(super::boundary(2, true, false, 4), 4);
+        assert!(reorder(&mut queue, 7, 10));
+        assert_eq!(queue, [7, 10, 8, 9]);
+        assert_eq!(super::boundary(4, true, true, 1), 4);
+    }
+
     #[test]
     fn drag_in_both_directions_and_ignore_stale_rows() {
         let mut q = vec![1, 2, 3, 4];

@@ -78,7 +78,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.mudita.mmd.components.slider.SliderMMD
+import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.FastRewind
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
 import com.mudita.mmd.components.text.TextMMD
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -94,6 +97,7 @@ fun MiniPlayerBar(
     onOpenQueue: () -> Unit,
     onTogglePlay: () -> Unit,
 ) {
+    val remote by PlaybackLink.remote.collectAsState()
     val resumed = LocalResumed.current
     var tick by remember { mutableIntStateOf(0) }
     LaunchedEffect(resumed, isPlaying, track.path) {
@@ -103,10 +107,10 @@ fun MiniPlayerBar(
             tick++
         }
     }
-    val livePos = remember(positionMs, tick, resumed, track.path) {
+    val livePos = remember(positionMs, tick, resumed, track.path, isPlaying, remote != null) {
         if (isPlaying) PlaybackController.currentPositionMs() else positionMs
     }
-    val duration = durationMs.coerceAtLeast(track.durationMs)
+    val duration = durationMs.takeIf { it > 0L } ?: track.durationMs
     val progress = if (duration > 0L) (livePos.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
 
     Box(
@@ -135,7 +139,7 @@ fun MiniPlayerBar(
                     overflow = TextOverflow.Ellipsis,
                 )
                 TextMMD(
-                    if (PlaybackLink.remote.value != null) "Computer · ${track.subtitleLabel}" else track.subtitleLabel,
+                    outputLabel(track, remote, isPlaying, short = true),
                     style = MaterialTheme.typography.labelSmall,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -160,16 +164,7 @@ fun MiniPlayerBar(
                 )
             }
         }
-        // Thick solid black progress bar flush along the bottom edge above the 2px SolidRule.
-        if (progress > 0f) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .fillMaxWidth(progress)
-                    .height(4.dp)
-                    .background(LocalEinkPalette.current.ink),
-            )
-        }
+        PlaybackRail(track, remote, progress, Modifier.align(Alignment.BottomStart))
     }
 }
 
@@ -197,10 +192,10 @@ fun NowPlayingScreen(
             tick++
         }
     }
-    val livePos = remember(playback.positionMs, tick, resumed) {
+    val livePos = remember(playback.positionMs, tick, resumed, track.path, playback.isPlaying, remote != null) {
         if (playback.isPlaying) PlaybackController.currentPositionMs() else playback.positionMs
     }
-    val duration = playback.durationMs.coerceAtLeast(track.durationMs).coerceAtLeast(1L)
+    val duration = playback.durationMs.takeIf { it > 0L } ?: track.durationMs.coerceAtLeast(1L)
     val speedLabel = when (playback.speed) {
         1.0f -> "1x"
         1.25f -> "1.25x"
@@ -217,7 +212,6 @@ fun NowPlayingScreen(
     ) {
         AppBar(
             title = when {
-                remote != null -> "Now Playing"
                 track.isPodcast -> track.showName
                 track.isAudiobook -> track.bookTitle
                 else -> "Now Playing"
@@ -256,35 +250,21 @@ fun NowPlayingScreen(
                     maxLines = if (compact) 1 else 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (remote != null) {
-                    TextMMD(if (playback.isPlaying) "Playing on computer" else "Paused on computer", style = MaterialTheme.typography.bodySmall)
-                } else if (track.copyInfo != null) {
-                    AudioLocation(track.copyInfo)
-                } else if (track.isMusic && track.album.isNotBlank()) {
-                    TextMMD(
-                        track.album,
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                } else if (track.supportsResume && track.publishedAtSec != null && !track.publishedYearOnly) {
-                    TextMMD(
-                        LibraryLogic.formatUploadDate(track.publishedAtSec, yearOnly = false),
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1,
-                    )
+                TextMMD(
+                    outputLabel(track, remote, playback.isPlaying, short = false),
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                if (!compact && track.isMusic && track.album.isNotBlank()) {
+                    TextMMD(track.album, style = MaterialTheme.typography.bodySmall, maxLines = 1)
                 }
             }
 
             // Scrubber + fixed-width timer digits
             Column {
-                SliderMMD(
-                    value = livePos.coerceIn(0L, duration).toFloat(),
-                    onValueChange = { PlaybackController.seekTo(it.toLong()) },
-                    valueRange = 0f..duration.toFloat(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                StreamBufferStrip(track.copyInfo)
+                PlaybackRail(track, remote, livePos.toFloat() / duration) {
+                    PlaybackController.seekTo((it * duration).toLong())
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -296,54 +276,71 @@ fun NowPlayingScreen(
 
                 Spacer(Modifier.height(if (compact) 8.dp else 28.dp))
 
-                // Main transport: optically even spacing across Prev, -10s, Play/Pause, +10s, Next
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(onClick = { PlaybackController.previous() }, modifier = Modifier.size(48.dp)) {
-                        Icon(Icons.Filled.SkipPrevious, "Previous", Modifier.size(34.dp), tint = LocalEinkPalette.current.ink)
-                    }
-                    Spacer(Modifier.width(4.dp))
-                    HoldSeekButton(
-                        icon = Icons.Filled.Replay10,
-                        contentDescription = "Rewind 10s or hold to scrub",
-                        tapDeltaMs = -10_000L,
-                        holdStepMs = -5_000L,
-                    )
-                    Spacer(Modifier.width(16.dp))
-                    Box(
-                        modifier = Modifier
-                            .size(68.dp)
-                            .background(LocalEinkPalette.current.ink, CircleShape)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = { PlaybackController.togglePlayPause() },
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = if (playback.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                            contentDescription = if (playback.isPlaying) "Pause" else "Play",
-                            modifier = Modifier.size(38.dp),
-                            tint = LocalEinkPalette.current.canvas,
+                // Keep all seven touch targets at least 48 dp. Use two rows on narrower screens.
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val wide = maxWidth >= 344.dp
+                    @Composable fun scan(forward: Boolean) {
+                        val sign = if (forward) 1L else -1L
+                        HoldSeekButton(
+                            icon = if (forward) Icons.Filled.FastForward else Icons.Filled.FastRewind,
+                            contentDescription = if (forward) "Fast forward 30 seconds" else "Rewind 30 seconds",
+                            tapDeltaMs = sign * 30_000L, holdStepMs = sign * 10_000L,
                         )
                     }
-                    Spacer(Modifier.width(16.dp))
-                    HoldSeekButton(
-                        icon = Icons.Filled.Forward10,
-                        contentDescription = "Forward 10s or hold to scrub",
-                        tapDeltaMs = 10_000L,
-                        holdStepMs = 5_000L,
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    IconButton(onClick = { PlaybackController.next() }, modifier = Modifier.size(48.dp)) {
-                        Icon(Icons.Filled.SkipNext, "Next", Modifier.size(34.dp), tint = LocalEinkPalette.current.ink)
+                    Column {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            IconButton(onClick = { PlaybackController.previous() }, modifier = Modifier.size(48.dp)) {
+                                Icon(Icons.Filled.SkipPrevious, "Previous", Modifier.size(34.dp), tint = LocalEinkPalette.current.ink)
+                            }
+                            if (wide) scan(false)
+                            HoldSeekButton(
+                                icon = Icons.Filled.Replay10,
+                                contentDescription = "Rewind 10s or hold to scrub",
+                                tapDeltaMs = -10_000L,
+                                holdStepMs = -5_000L,
+                            )
+
+                            Box(
+                                modifier = Modifier
+                                    .size(if (wide) 56.dp else 60.dp)
+                                    .background(LocalEinkPalette.current.ink, CircleShape)
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                        onClick = { PlaybackController.togglePlayPause() },
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = if (playback.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                    contentDescription = if (playback.isPlaying) "Pause" else "Play",
+                                    modifier = Modifier.size(38.dp),
+                                    tint = LocalEinkPalette.current.canvas,
+                                )
+                            }
+
+                            HoldSeekButton(
+                                icon = Icons.Filled.Forward10,
+                                contentDescription = "Forward 10s or hold to scrub",
+                                tapDeltaMs = 10_000L,
+                                holdStepMs = 5_000L,
+                            )
+                            if (wide) scan(true)
+                            IconButton(onClick = { PlaybackController.next() }, modifier = Modifier.size(48.dp)) {
+                                Icon(Icons.Filled.SkipNext, "Next", Modifier.size(34.dp), tint = LocalEinkPalette.current.ink)
+                            }
+                        }
+
+                        if (!wide) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                            scan(false)
+                            scan(true)
+                        }
                     }
                 }
-
                 Spacer(Modifier.height(if (compact) 8.dp else 28.dp))
 
                 // Uniform 56x48dp secondary tiles — zero layout shift when cycling speed or toggling states.
@@ -445,6 +442,7 @@ private fun HoldSeekButton(
     Box(
         modifier = Modifier
             .size(48.dp)
+            .semantics { onClick { PlaybackController.seekBy(tapDeltaMs); true } }
             .pointerInput(tapDeltaMs, holdStepMs) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
@@ -458,9 +456,8 @@ private fun HoldSeekButton(
                             delay(250L)
                         }
                     }
-                    waitForUpOrCancellation()
-                    job.cancel()
-                    if (!held) {
+                    val released = try { waitForUpOrCancellation() != null } finally { job.cancel() }
+                    if (released && !held) {
                         PlaybackController.seekBy(tapDeltaMs)
                     }
                 }

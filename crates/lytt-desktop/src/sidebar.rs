@@ -52,6 +52,7 @@ impl Lytt {
                 .relative()
                 .child(
                     Button::new(id)
+                        .cursor_pointer()
                         .ghost()
                         .small()
                         .icon(crate::icons::icon(symbol))
@@ -115,14 +116,14 @@ impl Lytt {
                                 crate::icons::LyttIcon::Smartphone,
                                 phone,
                                 phone_tip,
-                                crate::settings::Page::Devices,
+                                crate::settings::Page::Phone,
                             ))
                             .child(status_button(
                                 "home-status",
                                 crate::icons::LyttIcon::Home,
                                 home,
                                 home_tip.into(),
-                                crate::settings::Page::Storage,
+                                crate::settings::Page::Heim,
                             )),
                     ),
             )
@@ -140,6 +141,7 @@ impl Lytt {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         Button::new("add")
+                            .cursor_pointer()
                             .ghost()
                             .small()
                             .icon(crate::icons::icon(crate::icons::LyttIcon::Plus))
@@ -148,6 +150,7 @@ impl Lytt {
                     )
                     .child(
                         Button::new("refresh")
+                            .cursor_pointer()
                             .ghost()
                             .small()
                             .map(|button| {
@@ -166,6 +169,7 @@ impl Lytt {
                     )
                     .child(
                         Button::new("settings")
+                            .cursor_pointer()
                             .ghost()
                             .small()
                             .icon(crate::icons::icon(crate::icons::LyttIcon::Settings))
@@ -182,6 +186,7 @@ impl Lytt {
         let mut nav = v_flex().p_2().gap_0p5();
         for (id, picture, label, page) in [
             ("music", I::Music, "Music", Selection::Music),
+            ("artists", I::Headphones, "Artists", Selection::Artists),
             ("podcasts", I::AudioLines, "Podcasts", Selection::Podcasts),
             ("books", I::Book, "Audiobooks", Selection::Audiobooks),
             ("playlists", I::Queue, "Playlists", Selection::Playlists),
@@ -189,16 +194,6 @@ impl Lytt {
             nav = nav.child(self.nav_item(id, picture, label, None, page, cx));
         }
         let (active, failed) = self.download_counts;
-        if active + failed > 0 {
-            nav = nav.child(self.nav_item(
-                "transfers",
-                I::ArrowDownToLine,
-                "Transfers",
-                Some((active + failed).to_string()),
-                Selection::Transfers,
-                cx,
-            ));
-        }
         let list = v_flex()
             .id("sidebar-feeds")
             .flex_1()
@@ -211,7 +206,7 @@ impl Lytt {
                 "discover",
                 I::Sparkles,
                 "Discover",
-                None,
+                (active + failed > 0).then(|| (active + failed).to_string()),
                 Selection::Latest,
                 cx,
             ))
@@ -249,6 +244,16 @@ impl Lytt {
                             .collect::<Vec<_>>(),
                     )
                 })
+            })
+            .when(!self.playlists.is_empty(), |list| {
+                list.child(div().mx_2().my_2().h(px(1.)).bg(cx.theme().sidebar_border))
+                    .child(
+                        v_flex().id("sidebar-playlists").gap_0p5().children(
+                            self.playlists
+                                .iter()
+                                .map(|pl| self.playlist_item(pl, cx).into_any_element()),
+                        ),
+                    )
             });
         let theme = cx.theme();
         v_flex()
@@ -265,6 +270,7 @@ impl Lytt {
 
     pub(crate) fn playlists_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let add = Button::new("new-playlist")
+            .cursor_pointer()
             .primary()
             .small()
             .label("New playlist")
@@ -297,7 +303,7 @@ impl Lytt {
             .when(empty, |col| {
                 col.child(self.empty_note(
                     crate::icons::LyttIcon::Queue,
-                    "Create a playlist, then use + on a track to add it.",
+                    "Create a playlist, then right-click a track to add it.",
                     cx,
                 ))
             })
@@ -326,7 +332,7 @@ impl Lytt {
     ) -> impl IntoElement {
         let theme = cx.theme();
         let active = self.selection == target
-            || (target == Selection::Playlists && matches!(self.selection, Selection::Playlist(_)));
+            || (target == Selection::Artists && matches!(self.selection, Selection::Artist(_)));
         h_flex()
             .id(id)
             .h_8()
@@ -373,7 +379,7 @@ impl Lytt {
         let count = pl.track_count;
         h_flex()
             .id(("playlist", id as u64))
-            .h_12()
+            .h_8()
             .flex_none()
             .px_2()
             .gap_2()

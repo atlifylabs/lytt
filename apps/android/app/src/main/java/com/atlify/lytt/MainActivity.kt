@@ -37,7 +37,7 @@ class MainActivity : ComponentActivity() {
     private var hasCameraPermission by mutableStateOf(false)
     private var pendingScanAction: (() -> Unit)? = null
     private var localTracks by mutableStateOf<List<Track>>(emptyList())
-    private val tracks get() = localTracks + SharedAudio.cards.value
+    private val tracks get() = PlaybackLink.categorize(localTracks + SharedAudio.cards.value)
     private var playlists by mutableStateOf<List<PlaylistModel>>(emptyList())
     private var musicStatus by mutableStateOf(StatusFilter.ALL)
     private var musicSort by mutableStateOf(SortOrder.RECENTLY_ADDED)
@@ -124,7 +124,11 @@ class MainActivity : ComponentActivity() {
             val shared by SharedAudio.cards.collectAsState()
             val revision by SharedAudio.revision.collectAsState()
             val sources by SharedAudio.sources.collectAsState()
-            LaunchedEffect(shared, localTracks, sources) {
+            val choices by PlaybackLink.categories.collectAsState()
+            val visibleTracks = androidx.compose.runtime.remember(shared, localTracks, sources, choices) {
+                PlaybackLink.categorize(localTracks + shared, choices)
+            }
+            LaunchedEffect(visibleTracks, sources) {
                 PlaybackLink.index(applicationContext, tracks)
                 PlaybackController.refreshTrackMetadata(tracks.associateBy { it.path })
             }
@@ -156,7 +160,7 @@ class MainActivity : ComponentActivity() {
                     MusicApp(
                         hasPermission = hasPermission,
                         canWriteFiles = playlistStore.canWrite(),
-                        tracks = localTracks + shared,
+                        tracks = visibleTracks,
                         playlists = playlists,
                         musicSort = musicSort,
                         musicStatus = musicStatus,

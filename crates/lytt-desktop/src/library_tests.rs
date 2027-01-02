@@ -163,9 +163,15 @@ fn import_backup_stream_keep_and_reopen_offline() -> Result<()> {
     let track = a.import_track(&root.join("music"), &original)?;
     assert_eq!(a.import_track(&root.join("music"), &original)?, track);
     assert!(!a.episode(track)?.unwrap().library.stored);
+    assert_eq!(a.backup_counts()?, (0, 1, 0));
+    a.set_category(track, false, Some(2))?;
+    assert_eq!(a.episode(track)?.unwrap().audio_category(), 2);
     assert_eq!(rt.block_on(backup(&source, &a, || {}))?.sent, 1);
     assert!(a.episode(track)?.unwrap().library.stored);
     assert_eq!(rt.block_on(backup(&source, &a, || {}))?.sent, 0);
+    assert_eq!(a.backup_counts()?, (1, 1, 1));
+    a.set_category(track, false, None)?;
+    assert_eq!(a.episode(track)?.unwrap().audio_category(), 0);
     drop(a);
     let mobile_dir = root.join("mobile");
     let media_dir = root.join("storage");
@@ -205,6 +211,11 @@ fn import_backup_stream_keep_and_reopen_offline() -> Result<()> {
     assert_eq!(rt.block_on(backup(&dest, &b, || {}))?.received, 1);
     let e = b.library()?.pop().unwrap();
     assert!(e.local_path.is_none() && e.library.stored);
+    assert_eq!(
+        e.audio_category(),
+        0,
+        "An override must not change the backup"
+    );
     let raw = b.manifest(e.id)?.unwrap();
     let mut record = lytt_sync::library::Backup::parse(&raw)?;
     let legacy = postcard::to_stdvec(&(

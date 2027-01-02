@@ -45,9 +45,8 @@ internal data class DevicePlan(
 }
 
 @Composable
-internal fun StorageScreen(connected: Boolean, onBack: () -> Unit) {
+internal fun StorageScreen(connected: Boolean, remote: Boolean, onBack: () -> Unit) {
     val app = LocalContext.current.applicationContext
-    var remote by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf<Pair<DevicePlan, String>?>(null) }
     val mine by SharedAudio.myStorage.collectAsState()
     val computer by SharedAudio.computerStorage.collectAsState()
@@ -86,17 +85,8 @@ internal fun StorageScreen(connected: Boolean, onBack: () -> Unit) {
         }
         return
     }
-    EinkScreen(title = "Storage", onBack = onBack) {
+    EinkScreen(title = if (remote) "Computer downloads" else "This phone", onBack = onBack) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-            Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (remote) {
-                    SecondaryButton("Phone", Modifier.weight(1f)) { remote = false }
-                    PrimaryButton("Computer", Modifier.weight(1f)) {}
-                } else {
-                    PrimaryButton("Phone", Modifier.weight(1f)) {}
-                    SecondaryButton("Computer", Modifier.weight(1f)) { remote = true }
-                }
-            }
             if (plan == null) {
                 Detail(if (remote) "Open Lytt on the paired computer to see its settings." else "Reading storage settings…")
                 return@Column
@@ -121,15 +111,6 @@ internal fun StorageScreen(connected: Boolean, onBack: () -> Unit) {
             if (!remote && plan.automatic && status.isNotEmpty()) Detail(status)
             Detail(if (remote) "Counts local library files. Reducing the limit never deletes tracks."
                 else "Lytt saves downloads on Wi-Fi while open. Your original files don’t count. Lowering the limit keeps existing downloads.")
-            Setting("Back up all to Heim", plan.backup) { on ->
-                if (on) {
-                    val sources = SharedAudio.sources.value.values.filterNot { it.backedUp }.distinctBy { it.id }
-                    val size = android.text.format.Formatter.formatFileSize(app, sources.sumOf { it.size })
-                    val amount = if (remote) "downloads and imports" else "${sources.size} tracks ($size) and new files"
-                    confirm = plan.copy(backup = true) to
-                        "Back up $amount from the $target, including tags and artwork, when Heim audio is enabled? Check free space in Heim first."
-                } else SharedAudio.updateStorage(app, plan.copy(backup = false), remote)
-            }
             if (!remote) {
                 if (connected || plan.manageable) {
                     Setting("Allow computer changes", plan.manageable) { on ->

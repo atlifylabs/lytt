@@ -98,8 +98,30 @@ impl Collection {
     }
 }
 
+/// Stream state is ephemeral, scoped to the active track. Both ends use
+/// millionths of the file so a seek can leave a visible unbuffered gap.
+#[derive(Clone, Default, Serialize, Deserialize, Debug)]
+pub struct StreamInfo {
+    pub id: String,
+    pub source: String,
+    pub ranges: Vec<(u32, u32)>,
+}
+
+impl StreamInfo {
+    fn valid(&self, now: Option<&Playing>) -> bool {
+        now.is_some_and(|n| n.id == self.id)
+            && matches!(self.source.as_str(), "local" | "peer" | "heim" | "loading")
+            && self.ranges.len() <= 8
+            && self.ranges.iter().all(|(a, b)| a <= b && *b <= 1_000_000)
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Reply {
+    #[serde(default)]
+    categories: Option<BTreeMap<String, u8>>,
+    #[serde(default)]
+    stream: Option<StreamInfo>,
     token: u64,
     now: Option<Playing>,
     revision: u64,
@@ -109,6 +131,8 @@ struct Reply {
 
 #[derive(Serialize, Default)]
 pub struct Snapshot {
+    pub categories: Option<BTreeMap<String, u8>>,
+    pub stream: Option<StreamInfo>,
     pub peer: String,
     pub token: u64,
     pub now: Option<Playing>,
@@ -138,6 +162,9 @@ struct Pending {
 }
 
 pub(super) struct Room {
+    categories: Option<BTreeMap<String, u8>>,
+    remote_categories: Option<BTreeMap<String, u8>>,
+    stream: Option<StreamInfo>,
     collection: Collection,
     episodes: Vec<EpisodeCard>,
     from_desktop: Vec<EpisodeCard>,
@@ -170,6 +197,9 @@ impl Room {
         };
         Ok(Self {
             collection,
+            stream: None,
+            categories: None,
+            remote_categories: None,
             episodes: vec![],
             from_desktop: vec![],
             revision: nonce(),
@@ -194,6 +224,7 @@ impl Room {
             self.peer = peer.into();
             self.known = 0;
             self.from_desktop.clear();
+            self.remote_categories = None;
             if self
                 .pending
                 .as_ref()
@@ -221,6 +252,11 @@ impl Room {
                     .map(|(k, (_, v))| (k.clone(), *v))
                     .collect()
             }),
+            categories: if changed {
+                self.remote_categories.clone()
+            } else {
+                None
+            },
             episodes: changed.then(|| self.from_desktop.clone()),
             ..Default::default()
         }
@@ -238,6 +274,12 @@ pub(super) fn snapshot(inner: &NodeInner, peer: &str, known: u64) -> WireRespons
     let reply = {
         let r = inner.listening.lock().unwrap();
         Reply {
+            categories: if r.revision != known {
+                r.categories.clone()
+            } else {
+                None
+            },
+            stream: r.stream.as_ref().filter(|s| s.valid(now.as_ref())).cloned(),
             token,
             now,
             revision: r.revision,
@@ -314,6 +356,10 @@ pub(super) async fn receive(inner: &NodeInner, peer: &str, body: String) -> Wire
 }
 
 impl LyttSyncNode {
+    pub fn publish_stream(&self, stream: Option<StreamInfo>) {
+        self.inner.listening.lock().unwrap().stream = stream;
+    }
+
     pub fn edit_lineup(&self, queue: Lineup) -> Result<()> {
         ensure!(queue.valid());
         let mut r = self.inner.listening.lock().unwrap();
@@ -342,6 +388,18 @@ impl LyttSyncNode {
         *pair = (pair.0.next(&self.inner.endpoint_id), liked);
         r.save(next)
     }
+    /// Only publish explicit choices. Never send artist rules or names.
+    pub fn publish_categories(&self, categories: BTreeMap<String, u8>) {
+        if categories.len() > MAX_ITEMS {
+            return;
+        }
+        let mut room = self.inner.listening.lock().unwrap();
+        if room.categories.as_ref() != Some(&categories) {
+            room.categories = Some(categories);
+            room.revision = nonce();
+        }
+    }
+
     pub fn publish_episodes(&self, items: Vec<EpisodeCard>) {
         let mut r = self.inner.listening.lock().unwrap();
         if r.episodes != items {
@@ -376,6 +434,13 @@ impl LyttSyncNode {
         ensure!(authorized(&self.inner, &peer));
         let mut r = self.inner.listening.lock().unwrap();
         ensure!(r.peer == peer);
+        if let Some(map) = reply.categories {
+            ensure!(map.len() <= MAX_ITEMS && map.iter().all(|(k, v)| digest(k) && *v <= 2));
+            if r.remote_categories.as_ref() != Some(&map) {
+                r.remote_categories = Some(map);
+                r.local_revision = nonce();
+            }
+        }
         if let Some(entries) = reply.episodes {
             ensure!(
                 entries.len() <= 1000
@@ -397,6 +462,7 @@ impl LyttSyncNode {
         r.known = reply.revision;
         let mut view = r.view(seen);
         view.token = reply.token;
+        view.stream = reply.stream.filter(|s| s.valid(reply.now.as_ref()));
         view.now = reply.now;
         Ok(view)
     }

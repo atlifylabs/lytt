@@ -12,6 +12,7 @@ use lytt_core::{EpisodeState, Feed, Playlist};
 
 use crate::app::{Lytt, Selection};
 use crate::format;
+use crate::icons::{LyttIcon as I, icon};
 use crate::sidebar::cover;
 
 impl Lytt {
@@ -21,7 +22,11 @@ impl Lytt {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let body = match self.selection {
-            Selection::Music | Selection::Podcasts | Selection::Audiobooks => self.library_page(cx),
+            Selection::Music
+            | Selection::Podcasts
+            | Selection::Audiobooks
+            | Selection::Artist(_)
+            | Selection::Artists => self.library_page(cx),
             Selection::Settings => self.render_settings(window, cx).into_any_element(),
             Selection::Feed(_) => match self.selected_feed().cloned() {
                 Some(feed) => v_flex()
@@ -31,13 +36,26 @@ impl Lytt {
                     .into_any_element(),
                 None => div().into_any_element(),
             },
-            Selection::Latest if self.feeds.is_empty() => self.welcome(cx).into_any_element(),
+            Selection::Latest if self.feeds.is_empty() && self.download_counts == (0, 0) => {
+                self.welcome(cx).into_any_element()
+            }
             Selection::Latest => v_flex()
                 .size_full()
                 .child(self.plain_header(
                     "Discover",
                     "The newest episodes from the shows you follow.".to_string(),
-                    Vec::new(),
+                    vec![
+                            Button::new("downloads")
+                                .cursor_pointer()
+                                .small()
+                                .ghost()
+                                .icon(icon(I::ArrowDownToLine))
+                                .label("Downloads")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.select(Selection::Transfers, cx)
+                                }))
+                                .into_any_element(),
+                        ],
                     cx,
                 ))
                 .child(self.episode_list(cx))
@@ -53,7 +71,7 @@ impl Lytt {
                 };
                 v_flex()
                     .size_full()
-                    .child(self.plain_header("Transfers", summary, actions, cx))
+                    .child(self.plain_header("Downloads", summary, actions, cx))
                     .child(self.episode_list(cx))
                     .into_any_element()
             }
@@ -61,7 +79,7 @@ impl Lytt {
                 Some(pl) => {
                     let actions = self.playlist_actions(&pl, cx);
                     let summary = if pl.track_count == 0 {
-                        "Empty playlist. Use the + button on any track to add it here.".to_string()
+                        "Empty playlist. Right-click a track to add it here.".to_string()
                     } else {
                         format::count(pl.track_count as usize, "track", "tracks")
                     };
@@ -92,6 +110,7 @@ impl Lytt {
         if has_failed {
             actions.push(
                 Button::new("clear-failed")
+                    .cursor_pointer()
                     .ghost()
                     .small()
                     .icon(crate::icons::icon(crate::icons::LyttIcon::Trash))
@@ -107,6 +126,7 @@ impl Lytt {
         if self.settings.keep_local_copy {
             actions.push(
                 Button::new("open-folder")
+                    .cursor_pointer()
                     .ghost()
                     .small()
                     .icon(crate::icons::icon(crate::icons::LyttIcon::FolderOpen))
@@ -139,6 +159,7 @@ impl Lytt {
         if missing > 0 {
             actions.push(
                 Button::new("playlist-download-all")
+                    .cursor_pointer()
                     .primary()
                     .small()
                     .icon(crate::icons::icon(crate::icons::LyttIcon::ArrowDownToLine))
@@ -153,6 +174,7 @@ impl Lytt {
         let rename_name = name.clone();
         actions.push(
             Button::new("playlist-rename")
+                .cursor_pointer()
                 .ghost()
                 .small()
                 .label("Rename")
@@ -174,6 +196,7 @@ impl Lytt {
         );
         actions.push(
             Button::new("playlist-delete")
+                .cursor_pointer()
                 .ghost()
                 .small()
                 .icon(crate::icons::icon(crate::icons::LyttIcon::Trash))
@@ -243,6 +266,7 @@ impl Lytt {
         // A playlist is usually wanted whole; a show, a few at a time.
         let take = if feed.kind.is_collection() {
             Button::new("take-all")
+                .cursor_pointer()
                 .small()
                 .icon(crate::icons::icon(crate::icons::LyttIcon::ArrowDownToLine))
                 .label(if takeable == feed.episode_count as usize {
@@ -254,6 +278,7 @@ impl Lytt {
                 .on_click(cx.listener(|this, _, _, cx| this.take(None, cx)))
         } else {
             Button::new("take-latest")
+                .cursor_pointer()
                 .small()
                 .icon(crate::icons::icon(crate::icons::LyttIcon::ArrowDownToLine))
                 .label("Download latest 3")
@@ -329,6 +354,7 @@ impl Lytt {
                     .when(feed.kind.is_collection(), |row| {
                         row.child(
                             Button::new("save-as-playlist")
+                                .cursor_pointer()
                                 .ghost()
                                 .small()
                                 .icon(crate::icons::icon(crate::icons::LyttIcon::Music))
@@ -343,6 +369,7 @@ impl Lytt {
                     })
                     .child(
                         Button::new("refresh-feed")
+                            .cursor_pointer()
                             .ghost()
                             .small()
                             .map(|button| {
@@ -359,6 +386,7 @@ impl Lytt {
                     .when_some(feed.site_url.clone(), |row, site| {
                         row.child(
                             Button::new("open-site")
+                                .cursor_pointer()
                                 .ghost()
                                 .small()
                                 .icon(crate::icons::icon(crate::icons::LyttIcon::ExternalLink))
@@ -369,6 +397,7 @@ impl Lytt {
                     .child(div().flex_1())
                     .child(
                         Button::new("unsubscribe")
+                            .cursor_pointer()
                             .ghost()
                             .small()
                             .label("Remove source")
@@ -499,7 +528,7 @@ impl Lytt {
                     ),
             )
             .child(
-                Button::new("welcome-add")
+                Button::new("welcome-add").cursor_pointer()
                     .primary()
                     .rounded_full()
                     .icon(crate::icons::icon(crate::icons::LyttIcon::Plus))

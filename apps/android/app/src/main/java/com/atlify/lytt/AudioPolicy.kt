@@ -22,17 +22,41 @@ internal object AudioPolicy {
     fun canStream(context: Context) = cellular(context) || localRoute(context)
 }
 
-// A read fetches the entire containing part. Mirror RangeReader's two-entry
+// A read fetches the entire containing part. Mirror RangeReader's bounded
 // cache, including non-contiguous ranges after decoder probes and seeks.
 internal data class StreamWindow(
-    val id: String, val length: Long, val partBytes: Long, val parts: List<Long> = emptyList()
+    val id: String, val length: Long, val partBytes: Long, val parts: List<Long> = emptyList(),
+    val source: String = "peer", val capacity: Int = 2,
 ) {
     fun read(position: Long): StreamWindow {
         val index = position / partBytes
         if (parts.firstOrNull() == index) return this
-        return copy(parts = (listOf(index) + parts.take(1)))
+        return copy(parts = listOf(index) + parts.filterNot { it == index }.take(capacity - 1))
     }
     fun ranges() = parts.map {
         (it * partBytes).toFloat() / length to minOf(length, (it + 1) * partBytes).toFloat() / length
+    }
+}
+
+/** MediaPlayer can report its previous position until an asynchronous seek
+ * has finished. Repeated button presses should build on the target instead.
+ */
+internal class PlaybackClock {
+    private var position = 0L
+    private var seekingUntil = 0L
+
+    fun seek(target: Long, now: Long) {
+        position = target.coerceAtLeast(0L)
+        seekingUntil = now + 2_000L
+    }
+
+    fun read(reported: Long, now: Long): Long {
+        if (seekingUntil != 0L) {
+            if (now < seekingUntil && kotlin.math.abs(reported - position) > 1_000L) return position
+            if (now >= seekingUntil) position = reported.coerceAtLeast(0L)
+            seekingUntil = 0L
+        }
+        position = maxOf(position, reported)
+        return position
     }
 }

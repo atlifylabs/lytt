@@ -48,7 +48,9 @@ impl Lytt {
             .player
             .current
             .as_ref()
-            .filter(|_| self.player.remote.is_none() && !view.error && !view.buffering)
+            // A seek drains the decoder temporarily. Publishing an empty
+            // player here would revoke the live session between seek and pause.
+            .filter(|_| self.player.remote.is_none() && !view.error)
             .and_then(|track| {
                 let id = track
                     .library
@@ -63,6 +65,19 @@ impl Lytt {
                     offered: false,
                 })
             });
+        self.sync_node.publish_stream(local.as_ref().map(|p| {
+            lytt_sync::listening::StreamInfo {
+                id: p.id.clone(),
+                source: match view.source {
+                    _ if view.buffering => "loading",
+                    Some(atlify_heim::files::Source::Home) => "heim",
+                    Some(atlify_heim::files::Source::Peer) => "peer",
+                    _ => "local",
+                }
+                .into(),
+                ranges: view.buffered.clone(),
+            }
+        }));
         if self.sync_node.publish_playback(local) {
             self.player.yield_to_phone();
         }
@@ -193,6 +208,14 @@ impl Lytt {
             });
         if let Some(track) = track {
             self.player.mirror(view.peer, view.token, &state, track);
+            if let Some(info) = view.stream {
+                self.player.view.buffered = info.ranges;
+                self.player.view.source = Some(match info.source.as_str() {
+                    "heim" => atlify_heim::files::Source::Home,
+                    "peer" => atlify_heim::files::Source::Peer,
+                    _ => atlify_heim::files::Source::Local,
+                });
+            }
         } else {
             self.player.disconnect();
         }
@@ -247,6 +270,9 @@ impl Lytt {
             }
             return;
         };
+        let Some(sequence) = self.player.settled_sequence() else {
+            return;
+        };
         self.handoff.reading = true;
         let node = self.sync_node.clone();
         let rt = self.sync_rt.clone();
@@ -260,7 +286,7 @@ impl Lytt {
                     return;
                 }
                 this.handoff.reading = false;
-                if this.handoff.taking {
+                if this.handoff.taking || this.player.settled_sequence() != Some(sequence) {
                     return;
                 }
                 match result {

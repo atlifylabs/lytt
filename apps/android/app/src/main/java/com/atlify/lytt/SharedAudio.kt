@@ -82,6 +82,7 @@ internal object SharedAudio {
     private var standalone: LyttNode? = null
     val progress = MutableStateFlow<Map<String, Int>>(emptyMap())
     val buffer = MutableStateFlow<StreamWindow?>(null)
+    private val activeSource = java.util.concurrent.atomic.AtomicReference<Source?>(null)
     val batchStatus = MutableStateFlow("")
     val pending = MutableStateFlow<Set<String>>(emptySet())
     val sources = MutableStateFlow<Map<String, BackupSource>>(emptyMap())
@@ -196,7 +197,7 @@ internal object SharedAudio {
                         val copy = it.copyInfo
                         copy != null && !copy.downloaded && copy.id !in ignoredIds
                     }
-                    val next = candidates.firstOrNull {
+                    val next = retryOrder(candidates, downloadCursor) { it.copyInfo!!.id }.firstOrNull {
                         val copy = it.copyInfo!!
                         copy.available && copy.size in 1..budget
                     }
@@ -226,14 +227,30 @@ internal object SharedAudio {
 
     // Runs under catalogLock on the IO dispatcher. Each file is separately
     // acknowledged, so changing settings never starts another transfer.
+    fun backupCandidates(index: Map<String, BackupSource>, library: List<Track>) =
+        (index.values + library.mapNotNull { it.copyInfo?.takeIf { c -> c.downloaded } }
+            .map { BackupSource(it.id, it.backedUp, it.size) })
+            .distinctBy { it.id }.filterNot { it.backedUp }
+
+    // Advance past a failed item on the next pass. A broken file should
+    // neither keep other tracks waiting nor start an unbounded retry loop.
+    private var backupCursor: String? = null
+    @Volatile private var downloadCursor: String? = null
+
+    internal fun <T> retryOrder(items: List<T>, cursor: String?, id: (T) -> String): List<T> {
+        val start = if (cursor == null) 0 else items.indexOfFirst { id(it) == cursor } + 1
+        return if (start in 1 until items.size) items.drop(start) + items.take(start) else items
+    }
+
     private suspend fun backUpBatch(app: Context) {
-        val missing = sources.value.values.filterNot { it.backedUp }.distinctBy { it.id }
+        val missing = backupCandidates(sources.value, cards.value)
         if (missing.isEmpty()) {
-            batchStatus.value = "All phone tracks backed up"
+            batchStatus.value = ""
             return
         }
         var saved = 0
-        for (source in missing.take(8)) {
+        var failed = 0
+        for (source in retryOrder(missing, backupCursor) { it.id }.take(8)) {
             currentCoroutineContext().ensureActive()
             if (!enabled(app) || !readStorage(app, false).backup) return
             if (!AudioPolicy.localRoute(app)) {
@@ -245,37 +262,18 @@ internal object SharedAudio {
                 useNode(app) { it.backupAudio(source.id) }
                 saved++
             } catch (_: Exception) {
-                batchStatus.value = "Backup stopped. Check Heim storage and connection."
-                runCatching {
-                    val paused = readStorage(app, false).copy(backup = false)
-                    myStorage.value = readStorage(app, false, paused)
-                }
-                return
+                currentCoroutineContext().ensureActive()
+                backupCursor = source.id
+                failed++
+                if (failed >= 2) break
             }
         }
-        batchStatus.value = if (missing.size == saved) "All phone tracks backed up" else "${missing.size - saved} left"
-        refresh()
-    }
-
-    fun backup(context: Context, source: BackupSource) {
-        val app = context.applicationContext
-        synchronized(this) {
-            if (source.id in pending.value || source.backedUp || !enabled(app)) return
-            pending.value += source.id
+        batchStatus.value = when {
+            failed > 0 -> "Backup interrupted · Will retry on Wi-Fi"
+            missing.size == saved -> ""
+            else -> "${missing.size - saved} left"
         }
-        worker.launch {
-            try {
-                catalogLock.withLock {
-                    useNode(app) { it.backupAudio(source.id) }
-                }
-                notify(app, "Backed up to Heim")
-            } catch (_: Exception) {
-                notify(app, "Couldn’t back up this track. Check Heim and available storage.")
-            } finally {
-                synchronized(this@SharedAudio) { pending.value -= source.id }
-                refresh()
-            }
-        }
+        if (saved > 0) refresh()
     }
 
     private fun remainingBudget(context: Context, plan: DevicePlan): Long {
@@ -310,11 +308,14 @@ internal object SharedAudio {
                         }
                     }
                 }
+                if (!copy.downloaded) activeSource.get()?.promote(copy.id)
                 completed = true
-                if (!automatic) notify(app, if (copy.downloaded) "Removed download" else "Downloaded for offline listening")
+                if (automatic) downloadCursor = null
             } catch (_: Exception) {
-                if (automatic) downloadStatus.value = "Retrying when the library refreshes"
-                else notify(app, if (copy.downloaded) "Keeping this copy. Check the other device." else "Couldn’t download. Check the connection and free space.")
+                if (automatic) {
+                    downloadCursor = copy.id
+                    downloadStatus.value = "Retrying when the library refreshes"
+                } else notify(app, if (copy.downloaded) "Keeping this copy. Check the other device." else "Couldn’t download. Check the connection and free space.")
             } finally {
                 progress.value = progress.value - copy.id
                 synchronized(this@SharedAudio) { pending.value -= copy.id }
@@ -330,6 +331,7 @@ internal object SharedAudio {
     // MediaPlayer calls readAt on its own worker. Rust fetches and verifies
     // only the requested parts, with the same bounded cache as desktop.
     class Source(context: Context, private val copy: AudioCopy, private val saved: File) : MediaDataSource() {
+        init { activeSource.set(this) }
         private var local: java.io.RandomAccessFile? = null
         private fun releaseStream() {
             val live = node ?: return
@@ -343,6 +345,14 @@ internal object SharedAudio {
         private var window: StreamWindow? = null
         @Volatile var blocked = false
             private set
+        @Synchronized fun promote(id: String) {
+            if (closed || id != copy.id || local != null) return
+            if (!saved.isFile || saved.length() != copy.size) return
+            local = runCatching { java.io.RandomAccessFile(saved, "r") }.getOrNull() ?: return
+            if (activeSource.get() === this) SharedAudio.buffer.compareAndSet(window, null)
+            releaseStream()
+        }
+
         override fun getSize() = copy.size
         @Synchronized override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
             if (closed || position >= copy.size) return -1
@@ -350,13 +360,7 @@ internal object SharedAudio {
             try {
                 // Only the verified file is published at this path. MediaPlayer
                 // keeps its decoder, precise byte offset and already queued audio.
-                if (local == null && saved.isFile && saved.length() == copy.size) {
-                    local = runCatching { java.io.RandomAccessFile(saved, "r") }.getOrNull()
-                    if (local != null) {
-                        SharedAudio.buffer.compareAndSet(window, null)
-                        releaseStream()
-                    }
-                }
+                if (local == null) promote(copy.id)
                 local?.let {
                     if (it.filePointer != position) it.seek(position)
                     return it.read(buffer, offset, size)
@@ -372,12 +376,12 @@ internal object SharedAudio {
                 }
                 if (key < 0) {
                     key = n.openTrack(copy.id)
-                    window = StreamWindow(copy.id, copy.size, n.audioPartBytes())
+                    window = StreamWindow(copy.id, copy.size, n.audioPartBytes(), source = n.trackSource(key), capacity = 8)
                 }
                 val bytes = n.readTrack(key, position, minOf(size, 128 * 1024))
                 if (bytes.isEmpty()) return -1
                 window = window?.read(position)
-                if (!closed) SharedAudio.buffer.value = window
+                if (!closed && activeSource.get() === this) SharedAudio.buffer.value = window
                 bytes.copyInto(buffer, offset)
                 return bytes.size
             } catch (e: Exception) {
@@ -386,7 +390,7 @@ internal object SharedAudio {
         }
         override fun close() {
             closed = true
-            SharedAudio.buffer.compareAndSet(window, null)
+            if (activeSource.compareAndSet(this, null)) SharedAudio.buffer.compareAndSet(window, null)
             worker.launch {
                 synchronized(this@Source) {
                     local?.close()

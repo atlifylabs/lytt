@@ -63,7 +63,6 @@ async fn exchange(home: &Home, db: &Store) -> Result<Report> {
 enum Upload {
     All,
     None,
-    Track(lytt_core::EpisodeId),
 }
 
 #[cfg(test)]
@@ -86,10 +85,18 @@ async fn sync_audio(
     let files = home.files().await?;
     let mut uploaded = 0;
     let mut failure = None;
-    for e in db.library()? {
-        if matches!(upload, Upload::Track(id) if id != e.id) {
-            continue;
-        }
+    let mut failures = 0;
+    // A pair of unreadable files should not starve the rest of the library.
+    let mut items = db.library()?;
+    let cursor = db
+        .note("backup-cursor")?
+        .and_then(|s| s.parse::<i64>().ok());
+    if let Some(id) = cursor
+        && let Some(i) = items.iter().position(|e| e.id == id)
+    {
+        items.rotate_left(i + 1);
+    }
+    for e in items {
         let Some(path) = &e.local_path else { continue };
         let Some(ext) = library::audio_ext(path) else {
             continue;
@@ -122,7 +129,7 @@ async fn sync_audio(
                 "file changed during backup"
             );
             let entry = Backup {
-                category: e.audio_category(),
+                category: e.source_category(),
                 title: label(&e.title),
                 artist: label(e.by()),
                 ext: ext.into(),
@@ -140,7 +147,11 @@ async fn sync_audio(
             Ok(()) => uploaded += 1,
             Err(err) => {
                 failure = Some(err);
-                break;
+                failures += 1;
+                if failures >= 2 {
+                    let _ = db.set_note("backup-cursor", &e.id.to_string());
+                    break;
+                }
             }
         }
     }
@@ -162,6 +173,7 @@ pub trait Input: Read + Seek + Send + Sync {}
 impl<T: Read + Seek + Send + Sync> Input for T {}
 pub struct Track {
     pub input: Box<dyn Input>,
+    pub buffered: Option<atlify_heim::files::BufferedRanges>,
     pub source: Source,
     ext: String,
     pub size: u64,
@@ -204,7 +216,7 @@ impl Track {
             tmp,
             &self.ext,
             &TrackInfo {
-                category: e.audio_category(),
+                category: e.source_category(),
                 title: &e.title,
                 artist: e.by(),
                 secs: e.duration_secs,
@@ -225,8 +237,10 @@ pub(crate) fn from_home(home: &Home, rt: Arc<Runtime>, data: &[u8]) -> Result<Tr
         let f = files.lock().unwrap_or_else(|e| e.into_inner());
         rt.block_on(f.part(&backup.file, idx))
             .map_err(io::Error::other)
-    })?;
+    })?
+    .with_cache_parts(8);
     Ok(Track {
+        buffered: Some(reader.buffered()),
         input: Box::new(reader),
         source: Source::Home,
         ext: backup.ext,
@@ -248,7 +262,7 @@ impl Catalog {
     pub fn new(engine: Engine, dir: &Path, node: LyttSyncNode, rt: Arc<Runtime>) -> Self {
         let home = Home::new(&dir.join("audio"), atlify_heim::App::LyttMedia);
         // Older desktops backed up all imports whenever audio was enabled.
-        // Preserve that choice once. New connections start with manual backup.
+        // Preserve that choice once. New connections start with automatic backup off.
         let mut settings = engine.settings();
         if settings.backup_all.is_none() {
             settings.backup_all = Some(home.enabled());
@@ -272,14 +286,6 @@ impl Catalog {
         } else {
             Upload::None
         })
-    }
-    pub fn backup_one(&self, id: lytt_core::EpisodeId) -> Result<()> {
-        self.run_sync(Upload::Track(id))?;
-        ensure!(
-            self.engine.library_store().manifest(id)?.is_some(),
-            "pending backup"
-        );
-        Ok(())
     }
     fn run_sync(&self, upload: Upload) -> Result<Report> {
         let _guard = self.sync_lock.lock().unwrap();
@@ -312,7 +318,7 @@ impl Catalog {
             home_online: e.library.stored && self.online(),
         }
     }
-    fn peer(&self, path: &str) -> Result<Track> {
+    fn peer(&self, path: &str, home_available: bool) -> Result<Track> {
         let rel = path
             .strip_prefix("/storage/emulated/0/")
             .or_else(|| path.strip_prefix("/sdcard/"))
@@ -320,14 +326,18 @@ impl Catalog {
         let ext = library::audio_ext(Path::new(rel))
             .context("unknown audio format")?
             .to_owned();
-        let mut audio = self.rt.block_on(self.node.open_audio(rel))?;
+        let mut audio = self
+            .rt
+            .block_on(self.node.try_peer_audio(rel, home_available))?;
         let size = audio.size();
         ensure!(size <= MAX_FILE, "file too large");
         let rt = self.rt.clone();
         let reader = RangeReader::new(size, move |idx| {
             rt.block_on(audio.part(idx)).map_err(io::Error::other)
-        })?;
+        })?
+        .with_cache_parts(8);
         Ok(Track {
+            buffered: Some(reader.buffered()),
             input: Box::new(reader),
             source: Source::Peer,
             ext,
@@ -343,6 +353,7 @@ impl Catalog {
         {
             return Ok(Track {
                 size: f.metadata()?.len(),
+                buffered: None,
                 input: Box::new(f),
                 source: Source::Local,
                 ext: String::new(),
@@ -352,7 +363,7 @@ impl Catalog {
         if status.peer_online
             && let Some(p) = self.phone_path(e)
         {
-            match self.peer(&p) {
+            match self.peer(&p, status.home_online) {
                 Ok(mut track) => {
                     if let Some(hash) = e.library.audio_id.as_ref() {
                         track.digest = Some(*blake3::Hash::from_hex(hash)?.as_bytes());
@@ -539,6 +550,15 @@ impl Catalog {
                 .collect(),
         );
         let items = db.library()?;
+        self.node.publish_categories(
+            items
+                .iter()
+                .filter_map(|e| {
+                    let kind = e.library.track_override.or(e.library.artist_override)?;
+                    Some((e.library.audio_id.clone()?, kind))
+                })
+                .collect(),
+        );
         let paths = items
             .iter()
             .filter_map(|e| {
@@ -547,7 +567,7 @@ impl Catalog {
                     title: e.title.clone(),
                     artist: e.by().to_owned(),
                     secs: e.duration_secs,
-                    category: e.audio_category(),
+                    category: e.source_category(),
                     relative: None,
                 })
             })

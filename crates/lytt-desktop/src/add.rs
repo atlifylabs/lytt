@@ -581,11 +581,13 @@ impl Render for AddDialog {
                     .gap_2()
                     .child(
                         Button::new("add-cancel")
+                            .cursor_pointer()
                             .label("Cancel")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
                         Button::new("add-go")
+                            .cursor_pointer()
                             .primary()
                             .label(label)
                             .loading(busy)

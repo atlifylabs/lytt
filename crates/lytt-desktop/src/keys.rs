@@ -36,6 +36,11 @@ impl Lytt {
             return self.finder_key(key, primary, window, cx);
         }
         if ks.modifiers.shift {
+            if !primary && matches!(key, "left" | "right") && self.player.id().is_some() {
+                self.player.jump(key == "right", 30_000);
+                cx.notify();
+                return true;
+            }
             return false;
         }
         if primary || key == "f1" || key == "f5" {

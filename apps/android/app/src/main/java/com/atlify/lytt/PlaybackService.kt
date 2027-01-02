@@ -36,6 +36,8 @@ data class PlaybackState(
     val shuffle: Boolean = false,
     val speed: Float = 1.0f,
     val stateVersion: Long = 0L,
+    val streamSource: String = "",
+    val buffered: List<Pair<Float, Float>> = emptyList(),
 ) {
     val currentTrack: Track? get() = queueState.currentTrack
     val userQueue: List<Track> get() = queueState.userQueue
@@ -90,7 +92,12 @@ object PlaybackController {
     }
 
     internal fun playShared(context: Context, state: PlaybackState, position: Long) {
-        runOrStartService(context) { it.playShared(state, position) }
+        // Keep a visible track while the service starts. Dropping to an
+        // empty player for one frame pops Now Playing off the back stack.
+        val local = state.copy(isPlaying = false, positionMs = position,
+            streamSource = "", buffered = emptyList())
+        if (service == null) applyShared(local)
+        runOrStartService(context) { it.playShared(local, position) }
     }
 
     fun playNext(context: Context, track: Track) {
@@ -197,6 +204,7 @@ class PlaybackService : Service() {
     private lateinit var stateStore: TrackStateStore
     private lateinit var audioManager: AudioManager
     private lateinit var mediaSession: MediaSessionCompat
+    private var clock = PlaybackClock()
     private var mediaPlayer: MediaPlayer? = null
     private var preparing: MediaPlayer? = null
     private var source: SharedAudio.Source? = null
@@ -227,8 +235,8 @@ class PlaybackService : Service() {
             val mp = mediaPlayer
             val track = PlaybackController.state.value.currentTrack
             if (mp != null && track != null && mp.isPlaying) {
-                val pos = mp.currentPosition.toLong()
-                val dur = mp.duration.toLong().coerceAtLeast(track.durationMs)
+                val pos = currentPositionMs()
+                val dur = mp.duration.toLong().takeIf { it > 0L } ?: track.durationMs
                 val clearListened = if (!isNearEnd(pos, dur)) false else null
                 if (track.supportsResume) {
                     stateStore.savePosition(track.path, pos, markListened = clearListened)
@@ -507,7 +515,7 @@ class PlaybackService : Service() {
 
     fun skipPrevious() {
         val mp = mediaPlayer
-        if (mp != null && mp.currentPosition > 3000) {
+        if (mp != null && currentPositionMs() > 3000) {
             seekTo(0L)
             return
         }
@@ -521,7 +529,7 @@ class PlaybackService : Service() {
     fun seekBy(deltaMs: Long) {
         val mp = mediaPlayer ?: return
         val duration = mp.duration.toLong().coerceAtLeast(0L)
-        val target = (mp.currentPosition.toLong() + deltaMs).coerceIn(0L, duration)
+        val target = (currentPositionMs() + deltaMs).coerceIn(0L, duration)
         seekTo(target)
     }
 
@@ -529,6 +537,7 @@ class PlaybackService : Service() {
         val mp = mediaPlayer ?: return
         val dur = mp.duration.toLong().coerceAtLeast(0L)
         val clamped = posMs.coerceIn(0L, dur)
+        clock.seek(clamped, android.os.SystemClock.elapsedRealtime())
         mp.seekTo(clamped.toInt())
         val track = PlaybackController.state.value.currentTrack
         val clearListened = if (!isNearEnd(clamped, dur)) false else null
@@ -588,7 +597,9 @@ class PlaybackService : Service() {
     }
 
     fun currentPositionMs(): Long = try {
-        mediaPlayer?.currentPosition?.toLong() ?: PlaybackController.state.value.positionMs
+        mediaPlayer?.let {
+            clock.read(it.currentPosition.toLong(), android.os.SystemClock.elapsedRealtime())
+        } ?: PlaybackController.state.value.positionMs
     } catch (_: Exception) {
         PlaybackController.state.value.positionMs
     }
@@ -646,17 +657,21 @@ class PlaybackService : Service() {
             mp.setOnPreparedListener {
                 if (it !== preparing) return@setOnPreparedListener
                 preparing = null
+                clock = PlaybackClock()
                 mediaPlayer = mp
                 try {
                     val duration = mp.duration.toLong().coerceAtLeast(0L)
                     val start = if (handoff != null) handoff.coerceIn(0L, (duration - 1).coerceAtLeast(0L))
                         else savedPos.takeIf { pos -> pos in 1000L until (duration - 3000L) } ?: 0L
-                    if (start > 0L) mp.seekTo(start.toInt())
+                    if (start > 0L) {
+                        clock.seek(start, android.os.SystemClock.elapsedRealtime())
+                        mp.seekTo(start.toInt())
+                    }
                     mp.start()
                     applySpeed(PlaybackController.state.value.speed)
                     registerNoisy()
                     PlaybackController.updateState { st ->
-                        st.copy(isPlaying = true, positionMs = start, durationMs = duration.coerceAtLeast(track.durationMs))
+                        st.copy(isPlaying = true, positionMs = start, durationMs = duration.takeIf { it > 0L } ?: track.durationMs)
                     }
                     startPositionSaver()
                     updateSessionMetadata(track, duration)
@@ -721,7 +736,7 @@ class PlaybackService : Service() {
         stopPositionSaver()
         unregisterNoisy()
         PlaybackController.updateState {
-            it.copy(isPlaying = false, positionMs = mp.currentPosition.toLong())
+            it.copy(isPlaying = false, positionMs = currentPositionMs())
         }
         updateSessionState()
         updateNotification()
@@ -746,8 +761,8 @@ class PlaybackService : Service() {
         val mp = mediaPlayer ?: return
         val track = PlaybackController.state.value.currentTrack ?: return
         if (!track.supportsResume) return
-        val pos = try { mp.currentPosition.toLong() } catch (_: Exception) { return }
-        val dur = try { mp.duration.toLong().coerceAtLeast(track.durationMs) } catch (_: Exception) { track.durationMs }
+        val pos = currentPositionMs()
+        val dur = try { mp.duration.toLong().takeIf { it > 0L } ?: track.durationMs } catch (_: Exception) { track.durationMs }
         val clearListened = if (!isNearEnd(pos, dur)) false else null
         stateStore.savePosition(track.path, pos, markListened = clearListened)
         PlaybackController.updateState { cur ->

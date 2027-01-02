@@ -160,6 +160,7 @@ impl Lytt {
 
     pub(crate) fn queue_toggle(&self, cx: &Context<Self>) -> AnyElement {
         let button = Button::new("show-queue")
+            .cursor_pointer()
             .small()
             .icon(icon(I::Queue))
             .tooltip(format!(
@@ -214,6 +215,7 @@ impl Lytt {
             .when(self.player.manual > usize::from(current.is_some()), |row| {
                 row.child(
                     Button::new("clear-queue")
+                        .cursor_pointer()
                         .ghost()
                         .small()
                         .label("Clear")
@@ -226,6 +228,7 @@ impl Lytt {
             })
             .child(
                 Button::new("close-queue")
+                    .cursor_pointer()
                     .ghost()
                     .small()
                     .icon(icon(I::X))
@@ -242,7 +245,7 @@ impl Lytt {
                 .text_center()
                 .text_color(t.muted_foreground)
                 .child(icon(I::Queue).size_6())
-                .child("Choose Play next or Play last in queue from a track’s menu.")
+                .child("Choose Play next in queue or Play last in queue from a track’s menu.")
                 .into_any_element()
         } else {
             uniform_list(
@@ -254,7 +257,7 @@ impl Lytt {
                         .map(|i| {
                             if i == boundary && boundary < this.player.queue.len() {
                                 let name = if this.player.name.is_empty() {
-                                    "Up next".to_owned()
+                                    "Next from Library".to_owned()
                                 } else {
                                     format!("Next from {}", this.player.name)
                                 };
@@ -324,6 +327,7 @@ impl Lytt {
                 .child("Unavailable")
                 .child(
                     Button::new(("forget", id as u64))
+                        .cursor_pointer()
                         .ghost()
                         .small()
                         .icon(icon(I::X))
@@ -365,7 +369,7 @@ impl Lytt {
             index,
             title: title.clone(),
         };
-        let cover = crate::sidebar::cover(track.image_path.as_deref(), &track.title, 34., cx);
+        let cover = self.row_picture(track, crate::row::Picture::Square, cx);
         h_flex()
             .id(("queued", index))
             .h(px(60.))
@@ -375,28 +379,25 @@ impl Lytt {
             .pr_2()
             .when(current, |r| r.bg(t.list_active))
             .hover(|s| s.bg(hover))
-            .when(!current, |row| {
-                row.on_drag(drag, move |drag, _, window, cx| {
-                    cx.new(|cx| {
-                        DragTrack::scroll_at_edges(scroll.clone(), window, cx);
-                        drag.clone()
-                    })
+            .cursor_grab()
+            .on_drag(drag, move |drag, _, window, cx| {
+                cx.new(|cx| {
+                    DragTrack::scroll_at_edges(scroll.clone(), window, cx);
+                    drag.clone()
                 })
-                .drag_over::<DragTrack>(move |style, drag, _, _| {
-                    let s = style.cursor_grabbing();
-                    match drag.index.cmp(&index) {
-                        std::cmp::Ordering::Equal => s,
-                        std::cmp::Ordering::Greater => {
-                            s.bg(hover).border_t_2().border_color(accent)
-                        }
-                        std::cmp::Ordering::Less => s.bg(hover).border_b_2().border_color(accent),
-                    }
-                })
-                .on_drop(cx.listener(move |this, drag: &DragTrack, _, cx| {
-                    this.player.reorder(drag.id, id);
-                    cx.notify();
-                }))
             })
+            .drag_over::<DragTrack>(move |style, drag, _, _| {
+                let s = style.cursor_grabbing();
+                match drag.index.cmp(&index) {
+                    std::cmp::Ordering::Equal => s,
+                    std::cmp::Ordering::Greater => s.bg(hover).border_t_2().border_color(accent),
+                    std::cmp::Ordering::Less => s.bg(hover).border_b_2().border_color(accent),
+                }
+            })
+            .on_drop(cx.listener(move |this, drag: &DragTrack, _, cx| {
+                this.player.reorder(drag.id, id);
+                cx.notify();
+            }))
             .child(if current {
                 h_flex()
                     .w_4()
@@ -414,7 +415,7 @@ impl Lytt {
                     .child(drag_grip(t.muted_foreground))
                     .into_any_element()
             })
-            .child(cover)
+            .children(cover)
             .child(
                 v_flex()
                     .id(("queued-title", id as u64))

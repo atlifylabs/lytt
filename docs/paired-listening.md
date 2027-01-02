@@ -9,7 +9,7 @@ Use matching Lytt preview builds on a phone and a computer. Pair them once under
 | Neither player has an active track | Start a song on the device you want to hear. |
 | The computer is playing or paused and you pick another song on the connected phone | The computer loads the new song. The phone keeps its normal transport controls. |
 | The phone is playing and you press Space on the computer | The phone pauses. Press Space again to resume it. |
-| You choose **Play here** | The receiving player requests the current position. Once the old player releases its output and confirms, the new player starts from that point. |
+| You choose **Play here** on the phone or click the phone status under the title on desktop | The receiving player requests the current position. Once the old player releases its output and confirms, the new player starts from that point. |
 | You open a song again later | Music starts at zero. Podcasts and audiobooks use the last saved position. |
 | The connection goes away | The remote controls disappear. Each player can use its own files or an accessible Heim backup. |
 | Two independent sessions reconnect | Playing wins over paused. If they match, the computer wins the tie. Both must recognize the current track in the shared catalog. |
@@ -21,6 +21,8 @@ A paused session still has an output. On the phone, open **Now Playing** to see 
 - The queue holds your explicit choices first. **Next from** shows the rest of the album, playlist or list you started. Drag rows in the desktop queue or edit the queue on the phone. **Clear** keeps the current track and the list that follows.
 - The pair shares the actual shuffled order, repeat mode and likes. Find liked music under **Music → Liked**. Files need a shared audio ID before edits can travel. The desktop and phone each keep their own playlist files, volume, downloads and storage permissions.
 - Discover and manage feeds on the computer. While connected, the phone can browse up to 1,000 recent podcast listings awaiting download, including items without a publication date. **Download on computer** requests the episode by its catalog ID. Once the file is ready and indexed, you can stream it from the computer or save it for offline listening.
+- Choose **Set category** on desktop. An individual track choice takes priority over an artist rule, then Lytt falls back to the source category. Artist rules stay on the computer. When paired, the phone caches the resulting choices by audio ID, including for offline copies. Reset a rule on desktop and reconnect to pick up the change. A backup preserves the source category.
+- The player reports its source and cached audio ranges for the current track over the live connection. The solid section of the seek bar shows position. Shading on desktop or diagonal lines on E-Ink mark buffered audio. A seek can leave a gap. The display estimates time from file offsets.
 - Direct pairing carries live controls. Heim can preserve backed-up audio and spoken-audio progress when a player sleeps. A sleeping player cannot receive a playback command.
 
 ## Reconnecting safely

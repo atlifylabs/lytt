@@ -562,14 +562,15 @@ object LibraryLogic {
         )
     }
 
+    private fun searchText(value: String) = value.lowercase()
+        .replace('’', '\'').replace('‘', '\'').replace('ʼ', '\'').replace('＇', '\'')
+
     fun searchTracks(tracks: List<Track>, query: String): List<Track> {
-        val q = query.trim().lowercase()
-        if (q.isEmpty()) return tracks
+        val terms = searchText(query).split(Regex("\\s+")).filter(String::isNotEmpty)
+        if (terms.isEmpty()) return tracks
         return tracks.filter { t ->
-            t.title.lowercase().contains(q) ||
-                t.artist.lowercase().contains(q) ||
-                t.album.lowercase().contains(q) ||
-                t.folder.lowercase().contains(q)
+            val text = searchText(listOf(t.title, t.artist, t.album, t.folder).joinToString("\n"))
+            terms.all(text::contains)
         }
     }
 

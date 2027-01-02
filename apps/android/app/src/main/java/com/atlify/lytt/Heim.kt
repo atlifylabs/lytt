@@ -4,7 +4,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
@@ -23,7 +22,7 @@ internal data class HeimState(
 )
 
 @Composable
-internal fun HeimScreen(onBack: () -> Unit) {
+internal fun HeimScreen(connected: Boolean, onBack: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val state = LyttHome.state.collectAsState().value
     var linked by remember { mutableStateOf(File(context.filesDir, "lytt-sync/heim/membership.json").isFile) }
@@ -49,16 +48,38 @@ internal fun HeimScreen(onBack: () -> Unit) {
     }
     var confirmAll by remember { mutableStateOf(false) }
     val plan by SharedAudio.myStorage.collectAsState()
-    LaunchedEffect(Unit) { SharedAudio.refreshStorage(context, false) }
+    val cards by SharedAudio.cards.collectAsState()
+    val sources by SharedAudio.sources.collectAsState()
+    val stored = remember(cards, sources) {
+        (sources.values.filter { it.backedUp }.map { it.id } +
+            cards.mapNotNull { it.copyInfo?.takeIf { c -> c.backedUp }?.id }).distinct().size
+    }
+    val desktop by SharedAudio.computerStorage.collectAsState()
+    var confirmComputer by remember { mutableStateOf<DevicePlan?>(null) }
+    LaunchedEffect(connected) {
+        while (true) {
+            SharedAudio.refreshStorage(context, connected)
+            kotlinx.coroutines.delay(4000)
+        }
+    }
+    confirmComputer?.let { target ->
+        androidx.activity.compose.BackHandler { confirmComputer = null }
+        ConfirmScreen("Back up computer?", "Include downloads and imports from your paired computer when it has audio access to Heim.", "Enable",
+            { confirmComputer = null }, {
+                SharedAudio.updateStorage(context, target.copy(backup = true), true)
+                confirmComputer = null
+            })
+        return
+    }
     val automatic = plan?.backup == true
     val batchStatus by SharedAudio.batchStatus.collectAsState()
     if (confirmAll) {
         androidx.activity.compose.BackHandler { confirmAll = false }
-        val sources by SharedAudio.sources.collectAsState()
-        val missing = sources.values.filterNot { it.backedUp }.distinctBy { it.id }
+        val missing = SharedAudio.backupCandidates(sources, cards)
         val size = android.text.format.Formatter.formatFileSize(context, missing.sumOf { it.size })
-        ConfirmScreen("Back up all to Heim?",
-            "Back up ${missing.size} tracks ($size) and new files in Music, Podcasts and Audiobooks on Wi-Fi. Includes tags and artwork. Check free space in Heim first. Deleting phone copies leaves backups on Heim.",
+        val count = if (missing.size == 1) "1 track" else "${missing.size} tracks"
+        ConfirmScreen("Back up this phone?",
+            "Back up $count ($size) and future downloads and imports on Wi-Fi. Includes tags and artwork. Check free space in Heim first. Deleting phone copies leaves backups on Heim.",
             "Enable", { confirmAll = false }, {
                 SharedAudio.batchStatus.value = ""
                 plan?.let { SharedAudio.updateStorage(context, it.copy(backup = true)) }
@@ -69,22 +90,26 @@ internal fun HeimScreen(onBack: () -> Unit) {
     LaunchedEffect(Unit) { action("load") }
     com.atlify.eink.ui.EinkScreen(title = "Heim", onBack = onBack) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-            TextMMD("Audio", modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.titleLarge)
-            TextMMD("Play tracks from Heim when your computer is off. Hold a track to back it up. Audio and progress are separate permissions.", modifier = Modifier.padding(horizontal = 16.dp))
+            TextMMD("Audio backup", modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.titleLarge)
+            TextMMD("Stream from Heim even when your computer is off. Audio and listening progress have separate permissions.", modifier = Modifier.padding(horizontal = 16.dp))
+            if (stored > 0 || (audioEnabled && audioStatus == "Connected")) {
+                val summary = if (stored == 1) "1 track on Heim" else "$stored tracks on Heim"
+                TextMMD(if (audioEnabled && audioStatus == "Connected") summary else "$summary · Last known",
+                    modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.titleMedium)
+            }
             if (File(SharedAudio.root(context), "membership.json").isFile) {
-                SettingsNavRow(title = if (audioEnabled) "Pause audio" else "Enable audio",
-                    detail = if (audioEnabled) audioStatus.ifBlank { "Checking Heim…" } else if (automatic) "Resumes automatic backup on Wi-Fi" else "No automatic uploads from this phone",
-                    onClick = { SharedAudio.enable(context, !audioEnabled) })
+                SettingsSwitchRow("Audio access", audioEnabled) { SharedAudio.enable(context, it) }
+                if (audioEnabled && audioStatus != "Connected") {
+                    TextMMD(audioStatus.ifBlank { "Checking Heim…" }, modifier = Modifier.padding(16.dp))
+                }
                 if (audioEnabled) {
-                    SettingsSwitchRow("Back up all to Heim", automatic) {
+                    SettingsSwitchRow("Back up this phone", automatic) {
                         if (it) confirmAll = true else {
                             SharedAudio.batchStatus.value = ""
                             plan?.let { current -> SharedAudio.updateStorage(context, current.copy(backup = false)) }
                         }
                     }
-                    SettingsNavRow(title = "Sync audio now",
-                        detail = batchStatus.ifBlank { if (automatic) "Automatic backup on Wi-Fi" else "Only tracks you choose are uploaded" },
-                        onClick = { SharedAudio.refresh() })
+                    if (automatic) TextMMD(batchStatus.ifBlank { "Automatic backup on Wi-Fi" }, modifier = Modifier.padding(16.dp))
                 }
             } else if (HomeAccessActivity.hasPeer(context)) {
                 SettingsNavRow(title = "Connect audio", detail = "Review file access in Heim", onClick = {
@@ -92,6 +117,16 @@ internal fun HeimScreen(onBack: () -> Unit) {
                 })
             } else {
                 TextMMD("Install Heim to connect audio.", modifier = Modifier.padding(16.dp))
+            }
+            if (connected) desktop?.let { target ->
+                if (target.manageable) {
+                    SettingsSwitchRow("Back up computer", target.backup) {
+                        if (it) confirmComputer = target
+                        else SharedAudio.updateStorage(context, target.copy(backup = false), true)
+                    }
+                } else {
+                    TextMMD(if (target.backup) "Computer backup · On" else "Computer backup · Off", modifier = Modifier.padding(16.dp))
+                }
             }
             DottedDivider()
             TextMMD("Listening progress", modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.titleLarge)
@@ -112,13 +147,7 @@ internal fun HeimScreen(onBack: () -> Unit) {
                             runCatching { picker.launch(arrayOf("*/*")) }.onFailure { notice = "No document picker available" }
                         })
                     } else {
-                        SettingsNavRow(title = if (state.enabled) "Pause sync" else "Enable sync", detail = "After playback changes and on open",
-                            onClick = { action(if (state.enabled) "pause" else "enable") })
-                        if (state.enabled) SettingsNavRow(title = "Sync now", onClick = { action("sync") })
-                        if (state.device.isNotEmpty()) Column(Modifier.padding(16.dp)) {
-                            TextMMD("This installation")
-                            SelectionContainer { TextMMD(state.device, style = MaterialTheme.typography.bodyMedium) }
-                        }
+                        SettingsSwitchRow("Sync progress", state.enabled) { action(if (it) "enable" else "pause") }
                     }
                 }
             }

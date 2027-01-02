@@ -120,6 +120,16 @@ impl PeerAudio {
     }
 }
 impl LyttSyncNode {
+    /// A suspended peer can leave its connection looking alive for a full
+    /// RPC timeout. Only shorten startup when a recently synced home has a copy.
+    pub async fn try_peer_audio(&self, path: &str, home_available: bool) -> Result<PeerAudio> {
+        let open = self.open_audio(path);
+        if home_available {
+            tokio::time::timeout(std::time::Duration::from_secs(3), open).await?
+        } else {
+            open.await
+        }
+    }
     pub async fn open_audio(&self, path: &str) -> Result<PeerAudio> {
         check_path(path)?;
         let peer = self.status().active_peer_id.context("Player offline")?;

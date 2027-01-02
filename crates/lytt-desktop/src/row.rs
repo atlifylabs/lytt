@@ -137,9 +137,36 @@ impl Lytt {
             return div().h(px(ROW_HEIGHT)).into_any_element();
         };
         let theme = cx.theme();
+        if self.selection == Selection::Artists {
+            let id = episode.id;
+            return h_flex()
+                .id(("artist-row", id as u64))
+                .h(px(ROW_HEIGHT))
+                .px_5()
+                .gap_3()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.list_hover))
+                .children(self.row_picture(episode, Picture::Square, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(episode.by().to_owned()),
+                )
+                .child(
+                    crate::icons::icon(crate::icons::LyttIcon::Right)
+                        .size_4()
+                        .text_color(theme.muted_foreground),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.select(Selection::Artist(id), cx)))
+                .into_any_element();
+        }
         if matches!(
             self.selection,
-            Selection::Music | Selection::Podcasts | Selection::Audiobooks
+            Selection::Music | Selection::Podcasts | Selection::Audiobooks | Selection::Artist(_)
         ) {
             return self.track_row(episode, cx);
         }
@@ -301,7 +328,7 @@ impl Lytt {
             })
             .when(
                 episode.local_path.is_some() || episode.on_device() || episode.library.stored,
-                |row| row.child(self.play_button(episode, cx)),
+                |row| row.group("play-row").child(self.play_button(episode, cx)),
             )
             .child(main)
             .child(
@@ -329,6 +356,7 @@ impl Lytt {
 
         let label = |text: &'static str| div().text_xs().text_color(muted).child(text);
         let cancel = Button::new(("cancel", key))
+            .cursor_pointer()
             .ghost()
             .small()
             .icon(crate::icons::icon(crate::icons::LyttIcon::X))
@@ -408,6 +436,7 @@ impl Lytt {
                 )
                 .child(
                     Button::new(("retry", key))
+                        .cursor_pointer()
                         .small()
                         .label("Try again")
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -417,6 +446,7 @@ impl Lytt {
                 )
                 .into_any_element();
             let action = Button::new(("dismiss-failed", key))
+                .cursor_pointer()
                 .ghost()
                 .small()
                 .icon(crate::icons::icon(crate::icons::LyttIcon::Trash))
@@ -441,6 +471,7 @@ impl Lytt {
         }
         // Not taken yet.
         let take = Button::new(("take", key))
+            .cursor_pointer()
             .ghost()
             .small()
             .icon(crate::icons::icon(crate::icons::LyttIcon::ArrowDownToLine))

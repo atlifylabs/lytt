@@ -146,7 +146,7 @@ impl Published {
             more: end < self.tracks.len(),
         }
     }
-    /// Only a public, indexed phone file can be selected for a backup.
+    /// Select only public phone files here. Private copies require a catalog lookup.
     pub(super) fn backup_source(&self, id: &str) -> Result<(Listing, File, AudioVersion)> {
         let track = self
             .tracks
