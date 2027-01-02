@@ -979,6 +979,19 @@ impl Store {
         Ok(())
     }
 
+    /// Include tracks that only exist on Heim. A media ID follows the
+    /// same bytes across streaming, download and a later local import.
+    pub fn playback_paths(&self) -> Result<Vec<String>> {
+        let db = self.conn();
+        let mut stmt = db.prepare(
+            "SELECT device_path FROM episodes WHERE device_path IS NOT NULL
+             UNION SELECT 'audio/' || audio_id FROM episodes WHERE length(audio_id)=64",
+        )?;
+        Ok(stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// A partial Heim page and a direct update both touch only known tracks.
     /// An older observation can never move a newer bookmark forward or back.
     pub fn apply_checkpoints(
@@ -991,7 +1004,7 @@ impl Store {
         {
             let mut update = tx.prepare(
                 "UPDATE episodes SET listened=?2, playback_pos_secs=?3, resume_ms=?4,
-                last_played_at=?5,observed_at=?6 WHERE device_path=?1 AND observed_at<=?6
+                last_played_at=?5,observed_at=?6 WHERE (device_path=?1 OR audio_id=?7) AND observed_at<=?6
                 AND (listened<>?2 OR resume_ms<>?4 OR last_played_at<>?5 OR observed_at<>?6)",
             )?;
             for (path, p) in states {
@@ -1006,7 +1019,8 @@ impl Store {
                     p.position_ms / 1000,
                     p.position_ms,
                     p.last_played_at,
-                    stamp
+                    stamp,
+                    path.strip_prefix("audio/").filter(|s| s.len() == 64)
                 ])? > 0;
             }
         }

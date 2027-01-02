@@ -34,6 +34,8 @@ data class AudioCopy(
     }
 }
 
+internal data class BackupSource(val id: String, val backedUp: Boolean)
+
 internal object SharedAudio {
     private val worker = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val catalogLock = Mutex()
@@ -43,6 +45,7 @@ internal object SharedAudio {
     private var live: LyttNode? = null
     private var standalone: LyttNode? = null
     val pending = MutableStateFlow<Set<String>>(emptySet())
+    val sources = MutableStateFlow<Map<String, BackupSource>>(emptyMap())
     val cards = MutableStateFlow<List<Track>>(emptyList())
     val status = MutableStateFlow("")
     val revision = MutableStateFlow(0L)
@@ -88,6 +91,7 @@ internal object SharedAudio {
         worker.launch {
             runCatching { useNode(app) { it.enableAudio(on) } }
                 .onFailure { notify(app, "Couldn’t change audio access. Check Heim.") }
+            if (!enabled(app)) sources.value = emptyMap()
             status.value = if (enabled(app)) "Checking Heim…" else "Paused"
             refresh()
         }
@@ -117,6 +121,13 @@ internal object SharedAudio {
             try {
                 val result = JSONObject(useNode(context) { it.audioCatalog(files.toString(), sync) })
                 ensureActive()
+                val indexed = result.optJSONArray("sources")
+                sources.value = if (indexed != null && enabled(context)) buildMap {
+                    for (i in 0 until indexed.length()) {
+                        val entry = indexed.getJSONObject(i)
+                        put(entry.getString("path"), BackupSource(entry.getString("id"), entry.getBoolean("backed_up")))
+                    }
+                } else emptyMap()
                 val list = result.getJSONArray("tracks")
                 val states = TrackStateStore(context).use { it.allStates() }
                 cards.value = List(list.length()) { index ->
@@ -144,6 +155,27 @@ internal object SharedAudio {
                 throw e
             } catch (_: Exception) {
                 status.value = "Couldn’t refresh the shared library"
+            }
+        }
+    }
+
+    fun backup(context: Context, source: BackupSource) {
+        val app = context.applicationContext
+        synchronized(this) {
+            if (source.id in pending.value || source.backedUp || !enabled(app)) return
+            pending.value += source.id
+        }
+        worker.launch {
+            try {
+                catalogLock.withLock {
+                    useNode(app) { it.backupAudio(source.id) }
+                }
+                notify(app, "Backed up to Heim")
+            } catch (_: Exception) {
+                notify(app, "Couldn’t back up this track. Check Heim and available storage.")
+            } finally {
+                synchronized(this@SharedAudio) { pending.value -= source.id }
+                refresh()
             }
         }
     }

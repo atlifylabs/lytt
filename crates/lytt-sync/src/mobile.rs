@@ -99,45 +99,54 @@ impl Library {
         }
         Ok(())
     }
-    fn backup(&self, rt: &Runtime, db: &Connection, local: &[(PathBuf, Listing)]) -> Result<()> {
-        self.exchange(rt, db)?;
-        let mut needed = vec![];
-        for (path, t) in local {
-            let stored: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM tracks WHERE id=? AND manifest IS NOT NULL)",
-                [&t.id],
+    /// A catalog refresh can fetch and acknowledge manifests, but never
+    /// uploads audio. Only this explicit action can send a local file.
+    pub fn backup_track(&self, node: &LyttSyncNode, rt: &Runtime, id: &str) -> Result<()> {
+        let db = self.db()?;
+        self.exchange(rt, &db)?;
+        let confirmed = || -> Result<bool> {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tracks WHERE id=? AND confirmed=1)",
+                [id],
                 |r| r.get(0),
-            )?;
-            if !stored {
-                needed.push((path, t));
-            }
-            if needed.len() == 8 {
-                break;
-            }
-        }
-        if needed.is_empty() {
+            )?)
+        };
+        if confirmed()? {
             return Ok(());
         }
+        let (t, mut file, version) = node.inner.library.read().unwrap().backup_source(id)?;
+        // A file can have been replaced between the menu opening and consent.
+        ensure!(crate::audio::revision(&file)? == version, "changed audio");
+        ensure!(
+            blake3::Hasher::new()
+                .update_reader(&mut file)?
+                .finalize()
+                .to_hex()
+                .as_str()
+                == id,
+            "changed audio"
+        );
+        file.rewind()?;
         let files = rt.block_on(self.home.files())?;
-        for (path, t) in needed {
-            let file = rt.block_on(files.upload(File::open(path)?, t.size))?;
-            let b = Backup {
-                category: t.category,
-                title: t.title.clone(),
-                artist: t.artist.clone(),
-                ext: t.ext.clone(),
-                secs: t.secs,
-                file,
-            };
-            ensure!(b.id() == t.id, "changed audio");
-            db.execute(
-                "INSERT INTO tracks(id,track,manifest) VALUES(?,?,?)
-                ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest WHERE confirmed=0",
-                params![t.id, serde_json::to_string(t)?, b.encode()?],
-            )?;
-        }
+        let uploaded = rt.block_on(files.upload(file, t.size));
         rt.block_on(files.close());
-        self.exchange(rt, db)
+        let b = Backup {
+            category: t.category,
+            title: t.title.clone(),
+            artist: t.artist.clone(),
+            ext: t.ext.clone(),
+            secs: t.secs,
+            file: uploaded?,
+        };
+        ensure!(b.id() == id, "changed audio");
+        db.execute(
+            "INSERT INTO tracks(id,track,manifest) VALUES(?,?,?)
+            ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest WHERE confirmed=0",
+            params![t.id, serde_json::to_string(&t)?, b.encode()?],
+        )?;
+        self.exchange(rt, &db)?;
+        ensure!(confirmed()?, "backup awaiting confirmation");
+        Ok(())
     }
 
     /// Cache the last complete remote catalog. A partial exchange never
@@ -214,7 +223,7 @@ impl Library {
         let enabled = self.home.enabled();
         let mut error = false;
         if enabled && sync {
-            error = self.backup(rt, &db, &local).is_err();
+            error = self.exchange(rt, &db).is_err();
             let checked = if error {
                 0
             } else {
@@ -229,12 +238,16 @@ impl Library {
         let online =
             enabled && stamp != 0 && atlify_identity::now_epoch_ms().abs_diff(stamp) < 120_000;
         let mut cards = vec![];
+        let mut confirmed = HashSet::new();
         let mut q = db.prepare("SELECT track,peer,confirmed FROM tracks ORDER BY rowid DESC")?;
         let mut rows = q.query([])?;
         while let Some(row) = rows.next()? {
             let t: Listing = serde_json::from_str(&row.get::<_, String>(0)?)?;
             valid(&t)?;
             if public.contains(&t.id) {
+                if row.get::<_, bool>(2)? {
+                    confirmed.insert(t.id);
+                }
                 continue;
             }
             let path = self.saved(&t);
@@ -252,7 +265,19 @@ impl Library {
                 backed_up: stored,
             });
         }
-        Ok(serde_json::json!({"tracks":cards,"home":online,"error":error}).to_string())
+        let sources: Vec<_> = local
+            .iter()
+            .filter(|(_, t)| enabled && t.relative.is_some())
+            .map(|(path, t)| {
+                serde_json::json!({
+                    "path": path, "id": t.id, "backed_up": confirmed.contains(&t.id)
+                })
+            })
+            .collect();
+        Ok(
+            serde_json::json!({"tracks":cards,"home":online,"error":error,"sources":sources})
+                .to_string(),
+        )
     }
 
     pub fn open(&self, node: &LyttSyncNode, rt: Arc<Runtime>, id: &str) -> Result<Reader> {

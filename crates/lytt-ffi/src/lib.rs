@@ -157,6 +157,11 @@ impl LyttNode {
             )
             .map_err(ffi_err)
     }
+    pub fn backup_audio(&self, id: String) -> Result<(), LyttFfiError> {
+        self.audio
+            .backup_track(&self.node, &self.rt, &id)
+            .map_err(ffi_err)
+    }
     pub fn download_audio(&self, id: String) -> Result<(), LyttFfiError> {
         self.audio
             .save(&self.node, self.rt.clone(), &id)

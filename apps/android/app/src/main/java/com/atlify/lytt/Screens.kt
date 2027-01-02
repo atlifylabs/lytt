@@ -56,6 +56,7 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -1565,6 +1566,47 @@ private fun PlaylistDetailScreen(
 
 /* ---- Fixed-Height Rows (Follow the Lines: exact 72dp in all modes) --------- */
 
+@Composable
+private fun BackupAction(track: Track) {
+    val sources by SharedAudio.sources.collectAsState()
+    val source = sources[track.path] ?: return
+    val pending by SharedAudio.pending.collectAsState()
+    val busy = source.id in pending
+    val context = LocalContext.current
+    var confirm by remember(source.id) { mutableStateOf(false) }
+    val label = when {
+        source.backedUp -> "Backed up to Heim"
+        busy -> "Backing up…"
+        else -> "Back up to Heim"
+    }
+    ActionRow(if (source.backedUp) Icons.Filled.CheckCircle else Icons.Filled.Upload, label) {
+        if (!busy && !source.backedUp) confirm = true
+    }
+    DottedDivider()
+    if (confirm) {
+        val palette = LocalEinkPalette.current
+        val shape = RoundedCornerShape(8.dp)
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirm = false },
+            modifier = Modifier.border(1.dp, palette.ink, shape),
+            shape = shape,
+            containerColor = palette.canvas,
+            titleContentColor = palette.ink, textContentColor = palette.ink,
+            title = { TextMMD("Back up to Heim?") },
+            text = { TextMMD("Save “${track.title}” with its tags and artwork on your home. The backup stays on Heim if you delete the phone copy.") },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = {
+                    confirm = false
+                    SharedAudio.backup(context, source)
+                }) { TextMMD("Back up", color = palette.ink) }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { confirm = false }) { TextMMD("Cancel", color = palette.ink) }
+            }
+        )
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun OfflineButton(track: Track, inPlayer: Boolean = false) {
@@ -1598,8 +1640,11 @@ internal fun OfflineButton(track: Track, inPlayer: Boolean = false) {
     }
     if (confirm) {
         val palette = LocalEinkPalette.current
+        val shape = RoundedCornerShape(8.dp)
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { confirm = false },
+            modifier = Modifier.border(1.dp, palette.ink, shape),
+            shape = shape,
             containerColor = palette.canvas,
             titleContentColor = palette.ink, textContentColor = palette.ink,
             title = { TextMMD("Remove download?") },
@@ -2034,6 +2079,8 @@ private fun TrackActionsScreen(
             if (track.copyInfo != null) {
                 OfflineButton(track)
                 DottedDivider()
+            } else {
+                BackupAction(track)
             }
             if (onRemoveFromQueue != null) {
                 ActionRow(Icons.Filled.PlaylistRemove, "Remove from queue", onClick = onRemoveFromQueue)

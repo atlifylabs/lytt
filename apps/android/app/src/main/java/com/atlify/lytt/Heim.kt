@@ -51,10 +51,10 @@ internal fun HeimScreen(onBack: () -> Unit) {
     com.atlify.eink.ui.EinkScreen(title = "Heim", onBack = onBack) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
             TextMMD("Audio", modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.titleLarge)
-            TextMMD("Back up music, podcasts and audiobooks from this phone. Play from Heim when your computer is off. Download only what you want to keep here.", modifier = Modifier.padding(horizontal = 16.dp))
+            TextMMD("Play from Heim when your computer is off. To back up a track from this phone, press and hold it and choose Back up to Heim.", modifier = Modifier.padding(horizontal = 16.dp))
             if (File(SharedAudio.root(context), "membership.json").isFile) {
                 SettingsNavRow(title = if (audioEnabled) "Pause audio" else "Enable audio",
-                    detail = if (audioEnabled) audioStatus.ifBlank { "Checking Heim…" } else "Includes embedded artwork and tags",
+                    detail = if (audioEnabled) audioStatus.ifBlank { "Checking Heim…" } else "No automatic uploads from this phone",
                     onClick = { SharedAudio.enable(context, !audioEnabled) })
                 if (audioEnabled) SettingsNavRow(title = "Sync audio now", onClick = { SharedAudio.refresh() })
             } else if (HomeAccessActivity.hasPeer(context)) {

@@ -256,7 +256,44 @@ fn import_backup_stream_keep_and_reopen_offline() -> Result<()> {
         category: 0,
         relative: None,
     };
-    app.update(&phone, &rt, vec![upload], true)?;
+    let unselected = media_dir.join("Music/Other.wav");
+    std::fs::write(&unselected, [8; 16])?;
+    let other = lytt_sync::library::Local {
+        title: "Unselected".into(),
+        path: unselected,
+        ..upload.clone()
+    };
+    let refresh = || -> Result<serde_json::Value> {
+        Ok(serde_json::from_str(&app.update(
+            &phone,
+            &rt,
+            vec![upload.clone(), other.clone()],
+            true,
+        )?)?)
+    };
+    let catalog = refresh()?;
+    assert_eq!(catalog["sources"].as_array().unwrap().len(), 2);
+    rt.block_on(backup(&dest, &b, || {}))?;
+    assert!(
+        b.library()?
+            .iter()
+            .all(|e| e.title != "Recording" && e.title != "Unselected")
+    );
+    let id = blake3::hash(&copy).to_hex().to_string();
+    assert!(app.backup_track(&phone, &rt, "missing").is_err());
+    assert_eq!(catalog["home"], true);
+    app.backup_track(&phone, &rt, &id)?;
+    app.backup_track(&phone, &rt, &id)?;
+    let catalog = refresh()?;
+    assert!(
+        catalog["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["backed_up"] == (t["id"] == id))
+    );
+    rt.block_on(backup(&dest, &b, || {}))?;
+    assert!(b.library()?.iter().all(|e| e.title != "Unselected"));
     rt.block_on(backup(&dest, &b, || {}))?;
     let row = b
         .library()?
@@ -264,6 +301,18 @@ fn import_backup_stream_keep_and_reopen_offline() -> Result<()> {
         .find(|e| e.title == "Recording")
         .unwrap();
     assert!(row.local_path.is_none() && row.library.stored);
+    let bookmark = format!("audio/{id}");
+    assert!(b.playback_paths()?.contains(&bookmark));
+    assert!(b.apply_checkpoints(&std::collections::HashMap::from([(
+        bookmark,
+        lytt_core::PlaybackCheckpoint {
+            position_ms: 5067,
+            modified_at: 5001,
+            last_played_at: 5001,
+            listened: false,
+        }
+    )]))?);
+    assert_eq!(b.episode(row.id)?.unwrap().resume_ms(), 5067);
     let mut recording = from_home(&dest, rt.clone(), &b.manifest(row.id)?.unwrap())?;
     recording.input.seek(SeekFrom::End(-1))?;
     let mut value = [0];

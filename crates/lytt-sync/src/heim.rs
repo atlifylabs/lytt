@@ -1,4 +1,4 @@
-//! Playback checkpoints for the same relative media path on paired devices.
+//! Playback checkpoints for matching media paths and shared audio IDs.
 //! The home sees sealed records. The relative path never enters the event.
 use anyhow::{Result, ensure};
 use atlify_heim::{App, Home, Report};
@@ -50,6 +50,27 @@ fn key(path: &str) -> Option<[u8; 32]> {
     }
     Some(*blake3::hash(path.as_bytes()).as_bytes())
 }
+// Shared tracks use an app-private path on the phone, even before the
+// user downloads them. Match only this installation's offline directory.
+// The desktop knows the same content by its ID, without a device path.
+fn checkpoint_key(home: &Home, path: &str) -> Option<[u8; 32]> {
+    let id = if let Some(id) = path.strip_prefix("audio/") {
+        id
+    } else {
+        let file = std::path::Path::new(path);
+        let offline = home.directory.parent()?.join("offline");
+        if file.parent() != Some(offline.as_path()) {
+            return key(path);
+        }
+        crate::library::extension(file)?;
+        file.file_stem()?.to_str()?
+    };
+    if id.len() != 64 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    Some(*blake3::hash(format!("audio/{id}").as_bytes()).as_bytes())
+}
+
 struct Cache(Connection);
 impl Cache {
     fn open(db: Connection) -> Result<Self> {
@@ -94,6 +115,29 @@ impl Cache {
     }
 }
 
+/// Match a newly received catalog against the last durable bookmarks.
+/// Audio and progress have separate grants and may finish in either order.
+pub fn cached_positions(home: &Home, paths: impl IntoIterator<Item = String>) -> Result<Library> {
+    ensure!(
+        home.app() == App::Lytt && home.enabled(),
+        "Heim progress is paused"
+    );
+    let file = home.directory.join("checkpoints.sqlite");
+    let mut edits = Library::new();
+    if !file.is_file() {
+        return Ok(edits);
+    }
+    let cache = Cache::open(Connection::open(file)?)?;
+    for path in paths {
+        if let Some(id) = checkpoint_key(home, &path)
+            && let Some(event) = cache.get(&id)?
+        {
+            edits.insert(path, event.state);
+        }
+    }
+    Ok(edits)
+}
+
 /// Mobile players publish observations. Library-only desktops supply empty
 /// positions for the paths they know and never turn a missing item into a reset.
 pub async fn sync(home: &Home, known: &Library, publish: bool) -> Result<(Report, Library)> {
@@ -105,7 +149,9 @@ pub async fn sync(home: &Home, known: &Library, publish: bool) -> Result<(Report
         if !publish {
             break;
         }
-        let Some(item) = key(path) else { continue };
+        let Some(item) = checkpoint_key(home, path) else {
+            continue;
+        };
         if !state.valid() || (state.stamp() == 0 && !state.listened && state.position_ms == 0) {
             continue;
         }
@@ -131,7 +177,7 @@ pub async fn sync(home: &Home, known: &Library, publish: bool) -> Result<(Report
     let report = client.sync(|raw| cache.merge(raw)).await?;
     let mut edits = Library::new();
     for (path, current) in known {
-        if let Some(id) = key(path)
+        if let Some(id) = checkpoint_key(home, path)
             && let Some(event) = cache.get(&id)?
             && event.state != *current
             && (!publish || event.writer != writer)
@@ -275,8 +321,40 @@ mod interoperability {
             assert_eq!(sync(&a, &progress, true).await?.0.sent, 0);
         }
 
+        let id = "a".repeat(64);
+        let desktop_key = format!("audio/{id}");
+        let phone_key = a
+            .directory
+            .parent()
+            .unwrap()
+            .join("offline")
+            .join(format!("{id}.wav"));
+        let phone_key = phone_key.to_str().unwrap();
+        assert_eq!(
+            checkpoint_key(&a, phone_key),
+            checkpoint_key(&b, &desktop_key)
+        );
+        assert_eq!(checkpoint_key(&b, phone_key), None);
+        assert_eq!(checkpoint_key(&a, "audio/foo"), None);
+        let state = Position {
+            position_ms: 71009,
+            modified_at: 12,
+            ..Default::default()
+        };
+        let phone = Library::from([(phone_key.into(), state.clone())]);
+        assert_eq!(sync(&a, &phone, true).await?.0.sent, 1);
+        let desktop = Library::from([(desktop_key.clone(), Position::default())]);
+        // The progress sync can finish before the audio catalog exists.
+        assert!(sync(&b, &Library::new(), false).await?.1.is_empty());
+        assert_eq!(
+            cached_positions(&b, [desktop_key.clone()])?[&desktop_key],
+            state
+        );
+        assert_eq!(sync(&b, &desktop, false).await?.1[&desktop_key], state);
+
         b.set_enabled(false)?;
         assert!(b.connect().is_err());
+        assert!(cached_positions(&b, [desktop_key]).is_err());
         Ok(())
     }
 }

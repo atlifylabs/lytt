@@ -167,6 +167,28 @@ pub struct Lytt {
     _sync_tick: Task<()>,
 }
 
+fn apply_home_positions(engine: &Engine, home: &atlify_heim::Home) -> anyhow::Result<()> {
+    if !home.enabled() {
+        return Ok(());
+    }
+    let edits = lytt_sync::heim::cached_positions(home, engine.playback_paths()?)?;
+    let states = edits
+        .into_iter()
+        .map(|(path, p)| {
+            (
+                path,
+                lytt_core::PlaybackCheckpoint {
+                    position_ms: p.position_ms,
+                    listened: p.listened,
+                    last_played_at: p.last_played_at,
+                    modified_at: p.modified_at,
+                },
+            )
+        })
+        .collect();
+    engine.import_checkpoints(&states)
+}
+
 impl Lytt {
     pub fn new(
         engine: Engine,
@@ -187,11 +209,20 @@ impl Lytt {
         );
         catalog.follow_library();
         let player = Player::new(catalog.clone());
+        let progress = atlify_heim::Home::new(&data_dir, atlify_heim::App::Lytt);
+        let audio_engine = engine.clone();
         let audio_panel = cx.new(|cx| {
             atlify_gpui::home::HomePanel::new(
                 catalog.home.clone(),
                 "Back up all downloaded and imported tracks to Heim. Other approved devices can play them or keep a copy. Uses home storage.",
-                move || catalog.sync(),
+                move || {
+                    let report = catalog.sync()?;
+                    // A progress failure must leave audio available.
+                    if report.received > 0 && apply_home_positions(&audio_engine, &progress).is_err() {
+                        log::warn!("New bookmarks will be retried on the next progress sync");
+                    }
+                    Ok(report)
+                },
                 cx,
             )
         });
@@ -343,15 +374,18 @@ impl Lytt {
         let home = atlify_heim::Home::new(&data_dir, atlify_heim::App::Lytt);
         let checkpoints = engine.clone();
         let runtime = sync_rt.clone();
-        let home_panel=cx.new(|cx|atlify_gpui::home::HomePanel::new(home.clone(),
-          "Follow listening progress from your phone for tracks with the same media path. This permission covers progress only.",
-          move ||{
-              let paths=checkpoints.playback_paths()?.into_iter().map(|p|(p,Default::default())).collect();
-              let (report,edits)=runtime.block_on(lytt_sync::heim::sync(&home,&paths,false))?;
-              let states=edits.into_iter().map(|(path,p)|(path,lytt_core::PlaybackCheckpoint{position_ms:p.position_ms,listened:p.listened,last_played_at:p.last_played_at,modified_at:p.modified_at})).collect();
-              checkpoints.import_checkpoints(&states)?;
-              Ok(report)
-          },cx));
+        let home_panel = cx.new(|cx| {
+            atlify_gpui::home::HomePanel::new(
+                home.clone(),
+                "Resume phone playback for shared tracks and matching media paths. This permission covers progress only.",
+                move || {
+                    let (report, _) = runtime.block_on(lytt_sync::heim::sync(&home, &Default::default(), false))?;
+                    apply_home_positions(&checkpoints, &home)?;
+                    Ok(report)
+                },
+                cx,
+            )
+        });
         let mut this = Lytt {
             home_panel,
             audio_panel,

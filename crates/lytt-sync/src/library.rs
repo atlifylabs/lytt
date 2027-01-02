@@ -146,6 +146,16 @@ impl Published {
             more: end < self.tracks.len(),
         }
     }
+    /// Only a public, indexed phone file can be selected for a backup.
+    pub(super) fn backup_source(&self, id: &str) -> Result<(Listing, File, AudioVersion)> {
+        let track = self
+            .tracks
+            .iter()
+            .find(|t| t.id == id && t.relative.is_some())
+            .context("refresh the library before backing up this track")?;
+        let (file, version) = self.open(&name(track))?;
+        Ok((track.clone(), file, version))
+    }
     pub(super) fn open(&self, token: &str) -> Result<(File, AudioVersion)> {
         let (path, version) = self.files.get(token).context("track not shared")?;
         ensure!(path.symlink_metadata()?.is_file());

@@ -494,13 +494,7 @@ impl Engine {
     }
 
     pub fn playback_paths(&self) -> Result<Vec<String>> {
-        Ok(self
-            .inner
-            .store
-            .with_local_or_device()?
-            .into_iter()
-            .filter_map(|e| e.device_path)
-            .collect())
+        self.inner.store.playback_paths()
     }
     pub fn import_checkpoints(&self, states: &HashMap<String, PlaybackCheckpoint>) -> Result<()> {
         if self.inner.store.apply_checkpoints(states)? {

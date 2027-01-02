@@ -48,13 +48,13 @@ A seek requests the relevant part of the file. The player caches up to two 512 K
 
 [Heim](https://github.com/atlifylabs/heim/tree/5bded9aa0fb352b098383c85baee8fd59f188466/clients) is optional. For a phone, open **Settings → Heim → Connect audio** in Lytt, review the request in Heim, then choose **Enable audio**. On desktop select **Lytt audio** when connecting the computer, approve on Android, then enable audio sync in Lytt. Progress and audio have separate permissions.
 
-The audio grant covers Lytt’s local library, including imports, downloads, embedded tags and artwork. On Android it includes Music, Podcasts and Audiobooks. While the app is open, each sync pass backs up at most eight new or changed tracks. You can request a check in settings. Other approved players receive metadata separately and can stream a backed-up track or download it for offline listening.
+On Android, enabling audio lets you stream from Heim without uploading your library. Press and hold a local track in Music, Podcasts or Audiobooks and choose **Back up to Heim** to save that track, including embedded tags and artwork. With audio enabled, each desktop sync automatically backs up as many as eight new or changed local tracks. Other approved players can stream the backup while the original device is asleep, or choose **Download for offline**.
 
 Files are limited to 8 GiB each. Old versions and interrupted uploads count against the home’s quota. Removing a local copy leaves Heim’s copy in place. The preview has no storage reclamation. Keep independent backups.
 
 ### Listening progress
 
-The phone publishes listened status, playback position, last playback time and explicit resets. Another player can resume the same relative path under Music, Podcasts or Audiobooks. The desktop reads checkpoints for its library. These progress records exclude audio, file paths, artwork, queues and playlists. Moving a file to a different relative path changes its identity.
+The phone saves podcast and audiobook progress, including listened status, last playback time and explicit resets. Songs start from the beginning. The desktop matches streamed and offline library tracks by audio ID. For files in Music, Podcasts or Audiobooks it also recognizes the same relative path. These progress records exclude audio, file paths, artwork, queues and playlists. Moving a path-only track changes its identity.
 
 Heim is optional and starts off. Use matching development builds and a test profile for the [Atlify Home preview](https://github.com/atlifylabs/heim/tree/5bded9aa0fb352b098383c85baee8fd59f188466#atlify-home-preview). The public release installer above doesn’t include this flow.
 
