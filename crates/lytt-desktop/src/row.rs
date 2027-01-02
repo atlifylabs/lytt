@@ -139,7 +139,11 @@ impl Lytt {
         let theme = cx.theme();
         if matches!(
             self.selection,
-            Selection::Music | Selection::Podcasts | Selection::Audiobooks | Selection::Queue
+            Selection::Search
+                | Selection::Music
+                | Selection::Podcasts
+                | Selection::Audiobooks
+                | Selection::Queue
         ) {
             return self.track_row(episode, cx);
         }

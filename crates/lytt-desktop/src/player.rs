@@ -21,6 +21,7 @@ struct Playback {
     volume: f32,
     pos: u64,
     total: u64,
+    promote: Option<std::path::PathBuf>,
     ready: bool,
     complete: bool,
     failed: bool,
@@ -36,8 +37,22 @@ struct PlaybackInput {
 }
 impl Read for PlaybackInput {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.state.lock().unwrap().cancel {
-            return Ok(0);
+        let promote = {
+            let mut state = self.state.lock().unwrap();
+            if state.cancel {
+                return Ok(0);
+            }
+            state.promote.take()
+        };
+        // The decoder keeps its own lookahead. Switch at the underlying
+        // byte cursor so neither buffered samples nor the sink restart.
+        if let Some(path) = promote
+            && let Ok(mut local) = std::fs::File::open(path)
+            && let Ok(cursor) = self.bytes.stream_position()
+            && local.seek(SeekFrom::Start(cursor)).is_ok()
+        {
+            self.bytes = Box::new(local);
+            self.state.lock().unwrap().source = Some(Location::Local);
         }
         let result = self.bytes.read(buf);
         if result
@@ -305,8 +320,57 @@ impl Player {
         self.persist();
         self.start(first)
     }
+    pub fn refresh_active(&mut self) {
+        let (Some(state), Some(current)) = (&self.active, &self.current) else {
+            return;
+        };
+        if current
+            .local_path
+            .as_ref()
+            .is_some_and(|path| path.is_file())
+        {
+            return;
+        }
+        if let Some(e) = self.catalog.engine.episode(current.id)
+            && e.library.audio_id.is_some()
+            && e.library.audio_id == current.library.audio_id
+            && let Some(path) = &e.local_path
+            && path.is_file()
+        {
+            state.lock().unwrap().promote = Some(path.clone());
+            self.current = Some(e);
+        }
+    }
+
+    pub fn play_next(&mut self, id: EpisodeId) {
+        if self.id() == Some(id) {
+            return;
+        }
+        self.queue.retain(|v| *v != id);
+        let index = self
+            .id()
+            .and_then(|v| self.queue.iter().position(|k| *k == v))
+            .map_or(0, |i| i + 1);
+        self.queue.insert(index, id);
+        self.persist();
+    }
+    pub fn move_in_queue(&mut self, id: EpisodeId, dir: isize) {
+        if let Some(i) = self.queue.iter().position(|k| *k == id)
+            && let Some(j) = i.checked_add_signed(dir)
+            && j < self.queue.len()
+        {
+            self.queue.swap(i, j);
+            self.persist();
+        }
+    }
+    pub fn clear_queue(&mut self) {
+        let active = self.id();
+        self.queue.retain(|id| Some(*id) == active);
+        self.persist();
+    }
     pub fn enqueue(&mut self, id: EpisodeId) {
-        if !self.queue.contains(&id) {
+        if self.id() != Some(id) {
+            self.queue.retain(|track| *track != id);
             self.queue.push(id);
             self.persist();
         }
@@ -453,6 +517,24 @@ mod tests {
         assert!(reader.read_exact(&mut [0u8; 8]).is_err());
         let s = state.lock().unwrap();
         assert!(s.failed && !s.complete);
+    }
+
+    #[test]
+    fn saved_copy_takes_over_at_the_byte_cursor() {
+        let state = Shared::default();
+        let mut reader = PlaybackInput {
+            bytes: Box::new(io::Cursor::new(b"abcXXX")),
+            state: state.clone(),
+        };
+        let mut buf = [0; 3];
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"abc");
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"abcdef").unwrap();
+        state.lock().unwrap().promote = Some(file.path().to_owned());
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"def");
+        assert!(state.lock().unwrap().source == Some(Location::Local));
     }
 
     #[test]

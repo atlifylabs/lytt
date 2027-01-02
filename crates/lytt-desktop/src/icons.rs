@@ -38,6 +38,12 @@ pub enum LyttIcon {
     Previous,
     Next,
     Queue,
+    Search,
+    Down,
+    Right,
+    Up,
+    NextInQueue,
+    More,
     AddQueue,
     Shuffle,
     Repeat,
@@ -73,6 +79,12 @@ pub enum LyttIcon {
 
 pub fn icon(kind: LyttIcon) -> Icon {
     svg_icon(match kind {
+        LyttIcon::Search=>br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6"/></svg>"#,
+        LyttIcon::Down=>br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>"#,
+        LyttIcon::Right=>br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg>"#,
+        LyttIcon::Up=>br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M6 15l6-6 6 6"/></svg>"#,
+        LyttIcon::NextInQueue=>br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M3 5h18M3 12h7M3 19h7M14 10l7 5-7 5Z"/></svg>"#,
+        LyttIcon::More=>br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round"><path d="M5 12h.1M12 12h.1M19 12h.1"/></svg>"#,
         LyttIcon::Play=>br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M6 4l14 8-14 8Z"/></svg>"#,
         LyttIcon::Pause=>br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M7 4h3v16H7zM14 4h3v16h-3z"/></svg>"#,
         LyttIcon::Previous=>br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M5 5v14M19 5 8 12l11 7Z"/></svg>"#,

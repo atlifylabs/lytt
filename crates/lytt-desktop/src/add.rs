@@ -306,7 +306,7 @@ impl AddDialog {
                 .text_color(theme.muted_foreground)
                 .child(if self.text(cx).is_empty() {
                     "Podcasts, YouTube channels and playlists, and Spotify playlists and \
-                     albums become subscriptions. A single video or song is fetched once."
+                     albums become sources in Discover. A single video or song is fetched once."
                 } else if lytt_core::search::is_query(&self.text(cx)) {
                     "Press Enter to search for this."
                 } else {
@@ -466,7 +466,7 @@ impl AddDialog {
                     format::items(feed.kind, feed.episode_count)
                 );
                 if feed.already_subscribed {
-                    meta.push_str("  ·  already subscribed");
+                    meta.push_str("  ·  already in Discover");
                 }
                 card()
                     .child(cover(None, &feed.title, 44.0, cx))
@@ -562,13 +562,13 @@ impl Render for AddDialog {
             State::Idle | State::Failed(_) if is_query => ("Search", false),
             State::Idle | State::Failed(_) => ("Look up", false),
             State::Results { .. } => match self.chosen_hit().map(|hit| hit.kind) {
-                Some(kind) if kind.is_subscription() => ("Subscribe", false),
+                Some(kind) if kind.is_subscription() => ("Add source", false),
                 Some(_) => ("Download audio", false),
                 None => ("Choose one", false),
             },
             State::Looking => ("Looking…", true),
             State::Found(Resolved::Feed(feed)) if feed.already_subscribed => ("Done", false),
-            State::Found(Resolved::Feed(_)) => ("Subscribe", false),
+            State::Found(Resolved::Feed(_)) => ("Add source", false),
             State::Found(Resolved::Media(_)) => ("Download audio", false),
         };
         v_flex()

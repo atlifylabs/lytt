@@ -5456,6 +5456,7 @@ dependencies = [
  "blake3",
  "chrono",
  "embed-resource",
+ "fs4",
  "gpui-kit",
  "image",
  "log",

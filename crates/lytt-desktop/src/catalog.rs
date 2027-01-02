@@ -254,6 +254,7 @@ impl Catalog {
             settings.backup_all = Some(home.enabled());
             engine.update_settings(settings);
         }
+        let _ = node.storage_plan(engine.settings().backup_all == Some(true));
         Self {
             engine,
             home,
@@ -265,7 +266,8 @@ impl Catalog {
         }
     }
     pub fn sync(&self) -> Result<Report> {
-        self.run_sync(if self.engine.settings().backup_all == Some(true) {
+        let plan = self.node.storage_plan(false)?;
+        self.run_sync(if plan.backup_all {
             Upload::All
         } else {
             Upload::None
@@ -375,6 +377,9 @@ impl Catalog {
             e,
             progress,
         )?;
+        if let Some(hash) = &e.library.audio_id {
+            self.node.exclude_download(hash, false)?;
+        }
         let _ = self
             .engine
             .library_store()
@@ -398,6 +403,92 @@ impl Catalog {
         }
         let t = phone.tracks.get(e.library.audio_id.as_ref()?)?;
         Some(format!("Shared/{}", name(t)))
+    }
+    pub fn phone_download(&self, e: &Episode) -> bool {
+        let Some(id) = &e.library.audio_id else {
+            return false;
+        };
+        let phone = self.phone.lock().unwrap();
+        phone.endpoint.is_some()
+            && phone.endpoint == self.node.status().active_peer_id
+            && phone.tracks.get(id).is_some_and(|t| t.relative.is_none())
+    }
+    pub fn automatic_candidate(&self, plan: &lytt_sync::StoragePlan) -> Result<Option<Episode>> {
+        if !plan.automatic {
+            return Ok(None);
+        }
+        let library = self.engine.library_store().library()?;
+        let excluded = self.node.excluded_downloads()?;
+        let used = library
+            .iter()
+            .filter_map(|e| e.local_path.as_ref()?.metadata().ok())
+            .fold(0u64, |n, m| n.saturating_add(m.len()));
+        let folder = self.engine.settings().library_dir;
+        // The first download creates the library directory.
+        let volume = folder
+            .ancestors()
+            .find(|p| p.is_dir())
+            .context("Library volume unavailable")?;
+        let free = fs4::available_space(volume)?.saturating_sub(256 * 1024 * 1024);
+        Ok(library.into_iter().find(|e| {
+            let Some(hash) = &e.library.audio_id else {
+                return false;
+            };
+            let size = e.size_bytes.unwrap_or(0);
+            size <= free
+                && lytt_sync::storage::fits(plan.limit_mib, used, size)
+                && !excluded.contains(hash)
+                && self.availability(e).can_download()
+        }))
+    }
+    pub fn remove_copies(
+        &self,
+        id: lytt_core::EpisodeId,
+        hash: &str,
+        here: bool,
+        phone: bool,
+        plan: Option<&lytt_sync::StoragePlan>,
+    ) -> Result<()> {
+        let db = self.engine.library_store();
+        let episode = db.episode(id)?.context("Missing track")?;
+        ensure!(episode.library.audio_id.as_deref() == Some(hash));
+        let backed = db.manifest(id)?.is_some();
+        ensure!(!here || episode.library.pinned);
+        ensure!(!here || !phone || backed);
+        // Verify the remaining computer copy too if it is the only fallback.
+        if here || (phone && !backed) {
+            let file = episode.local_path.as_ref().context("Missing file")?;
+            let stamp = library::file_stamp(file)?;
+            ensure!(episode.library.file_stamp.as_ref() == Some(&stamp));
+            ensure!(
+                blake3::Hasher::new()
+                    .update_reader(File::open(file)?)?
+                    .finalize()
+                    .to_hex()
+                    .as_str()
+                    == hash
+            );
+            if here && !backed {
+                let path = self.phone_path(&episode).context("Phone offline")?;
+                let original = self.rt.block_on(self.node.open_audio(&path))?;
+                ensure!(original.size() == file.metadata()?.len());
+            }
+        }
+        if phone {
+            ensure!(self.phone_download(&episode));
+            self.rt.block_on(
+                self.node
+                    .remove_peer_download(hash, plan.context("Phone offline")?),
+            )?;
+            self.phone.lock().unwrap().tracks.remove(hash);
+            db.detach_phone(id)?;
+        }
+        if here {
+            self.node.exclude_download(hash, true)?;
+            db.remove_verified_download(&episode)?;
+        }
+        self.engine.library_changed();
+        Ok(())
     }
     pub fn follow_library(&self) {
         let catalog = self.clone();

@@ -16,6 +16,26 @@ use crate::format;
 use crate::icons::{LyttIcon, icon};
 use crate::theme::MONO_FONT_FAMILY;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Page {
+    General,
+    Storage,
+    Devices,
+    Discover,
+    Shortcuts,
+}
+
+/// In the dark theme both the thumb and the default checked track are
+/// near white. Give the track contrast against both thumb and background.
+pub(crate) fn setting_switch(id: impl Into<ElementId>, cx: &App) -> Switch {
+    let control = Switch::new(id);
+    if cx.theme().is_dark() {
+        control.color(rgb(0x737373))
+    } else {
+        control
+    }
+}
+
 impl Lytt {
     pub(crate) fn render_settings(
         &mut self,
@@ -25,7 +45,7 @@ impl Lytt {
         let iroh_section = self.iroh_sync_section(cx);
         let tools_section = self.tools_section(cx);
         let about_section = self.about_section(cx);
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
         let settings = self.settings.clone();
 
         let library = h_flex()
@@ -96,7 +116,7 @@ impl Lytt {
                       on: bool,
                       change: fn(&mut lytt_core::Settings, bool)|
          -> AnyElement {
-            Switch::new(id)
+            setting_switch(id, cx)
                 .checked(on)
                 .on_click(cx.listener(move |this, on: &bool, window, cx| {
                     let on = *on;
@@ -105,79 +125,159 @@ impl Lytt {
                 .into_any_element()
         };
 
+        let selected = self.settings_page;
+        let mut tabs = h_flex().gap_1().px_5().pb_3();
+        for (name, page) in [
+            ("General", Page::General),
+            ("Storage", Page::Storage),
+            ("Devices", Page::Devices),
+            ("Discover", Page::Discover),
+            ("Shortcuts", Page::Shortcuts),
+        ] {
+            tabs = tabs.child(
+                segment(name, selected == page)
+                    .on_click(cx.listener(move |this, _, _, cx| this.preferences(page, cx))),
+            );
+        }
+        let content = v_flex()
+            .id(("settings-body", selected as usize))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar();
+        let inner = v_flex().px_6().py_5().gap_6().max_w(px(880.)).w_full();
+        let panel = match selected {
+            Page::General => inner
+                .child(section("Appearance", cx).child(row(
+                    "Theme",
+                    "Light, dark, or whatever your system is using.",
+                    appearance.into_any_element(),
+                    false,
+                    cx,
+                )))
+                .child(
+                    section("On this computer", cx)
+                        .when(settings.keep_local_copy, |section| {
+                            section.child(row(
+                                "Library folder",
+                                "A new folder is used for new downloads; files already \
+                                     downloaded stay where they are.",
+                                library.into_any_element(),
+                                true,
+                                cx,
+                            ))
+                        })
+                        .child(row(
+                            "Audio quality",
+                            "Used when audio has to be converted to MP3 (videos and songs). \
+                                 Podcasts that are already MP3 are kept exactly as published.",
+                            quality.into_any_element(),
+                            false,
+                            cx,
+                        )),
+                )
+                .child(about_section),
+            Page::Discover => inner
+                .child(section("File names", cx).child(row(
+                    "Date in front of episode titles",
+                    "Titles become “2026-11-14 Episode name”, which keeps a show in \
+                                 order in the library.",
+                    toggle("date-prefix", settings.date_prefix_titles, |s, on| {
+                        s.date_prefix_titles = on
+                    }),
+                    false,
+                    cx,
+                )))
+                .child(section("YouTube", cx).child(row(
+                    "Leave out Shorts",
+                    "Channels list their full-length videos and live streams only.",
+                    toggle("skip-shorts", settings.skip_shorts, |s, on| {
+                        s.skip_shorts = on
+                    }),
+                    false,
+                    cx,
+                )))
+                .child(tools_section),
+            Page::Devices => inner.child(iroh_section).child(self.home_panel.clone()),
+            Page::Storage => inner
+                .child(self.render_storage(cx))
+                .child(self.audio_panel.clone()),
+            Page::Shortcuts => {
+                let mut list = inner;
+                for (label, actions) in [
+                    (
+                        "Playback",
+                        vec![
+                            ("Play or pause", "Space"),
+                            ("Jump 10 seconds", "←  /  →"),
+                            ("Change volume by 5%", "↑  /  ↓"),
+                            ("Previous or next track", "+←  /  +→"),
+                        ],
+                    ),
+                    (
+                        "Library",
+                        vec![
+                            ("Search all tracks", "+K"),
+                            ("Play first match", "Enter"),
+                            ("Return from search", "Esc"),
+                            ("Music, podcasts, audiobooks, playlists", "+1  –  +4"),
+                            ("Queue and Discover", "+5  /  +6"),
+                            ("Add a source or track", "+N"),
+                            ("Refresh sources", "+R  /  F5"),
+                        ],
+                    ),
+                    (
+                        "Lytt",
+                        vec![("Settings", "+,"), ("Keyboard shortcuts", "+/  /  F1")],
+                    ),
+                ] {
+                    let mut group = section(label, cx);
+                    for (desc, key) in actions {
+                        group = group.child(
+                            h_flex()
+                                .py_2()
+                                .gap_2()
+                                .justify_between()
+                                .text_sm()
+                                .child(desc)
+                                .child(
+                                    div()
+                                        .rounded_md()
+                                        .bg(theme.secondary)
+                                        .px_2()
+                                        .py_1()
+                                        .text_xs()
+                                        .child(key.replace("+", crate::keys::COMMAND)),
+                                ),
+                        );
+                    }
+                    list = list.child(group);
+                }
+                list.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("While typing, Space and arrow keys belong to the text field."),
+                )
+            }
+        };
         v_flex()
-            .id("settings")
             .size_full()
-            .overflow_y_scrollbar()
             .child(
                 v_flex()
-                    .px_8()
-                    .pt_7()
-                    .pb_10()
-                    .gap_8()
-                    .max_w(px(760.))
+                    .bg(theme.popover)
+                    .border_b_1()
+                    .border_color(theme.border)
                     .child(
                         div()
+                            .px_6()
+                            .py_4()
                             .text_2xl()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Settings"),
                     )
-                    .child(self.audio_panel.clone())
-                    .child(row("Back up all to Heim",
-                        "Save all downloads and imports when audio sync is enabled. Turn off to choose individual tracks. Check available storage in Heim first.",
-                        toggle("heim-all", settings.backup_all == Some(true), |s, on| s.backup_all = Some(on)), false, cx))
-                    .child(self.home_panel.clone())
-                    .child(iroh_section)
-                    .child(section("File names", cx).child(row(
-                        "Date in front of episode titles",
-                        "Titles become “2026-11-14 Episode name”, which keeps a show in \
-                                 order in the library.",
-                        toggle("date-prefix", settings.date_prefix_titles, |s, on| {
-                            s.date_prefix_titles = on
-                        }),
-                        false,
-                        cx,
-                    )))
-                    .child(section("YouTube", cx).child(row(
-                        "Leave out Shorts",
-                        "Channels list their full-length videos and live streams only.",
-                        toggle("skip-shorts", settings.skip_shorts, |s, on| {
-                            s.skip_shorts = on
-                        }),
-                        false,
-                        cx,
-                    )))
-                    .child(
-                        section("On this computer", cx)
-                            .when(settings.keep_local_copy, |section| {
-                                section.child(row(
-                                    "Library folder",
-                                    "A new folder is used for new downloads; files already \
-                                     downloaded stay where they are.",
-                                    library.into_any_element(),
-                                    true,
-                                    cx,
-                                ))
-                            })
-                            .child(row(
-                                "Audio quality",
-                                "Used when audio has to be converted to MP3 (videos and songs). \
-                                 Podcasts that are already MP3 are kept exactly as published.",
-                                quality.into_any_element(),
-                                false,
-                                cx,
-                            )),
-                    )
-                    .child(section("Appearance", cx).child(row(
-                        "Theme",
-                        "Light, dark, or whatever your system is using.",
-                        appearance.into_any_element(),
-                        false,
-                        cx,
-                    )))
-                    .child(tools_section)
-                    .child(about_section),
+                    .child(tabs),
             )
+            .child(content.child(panel))
     }
 
     fn iroh_sync_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -400,7 +500,7 @@ impl Lytt {
             .child(row(
                 "Local / direct only",
                 "Disable relay servers and connect only directly over your local network.",
-                Switch::new("iroh-direct-only")
+                setting_switch("iroh-direct-only", cx)
                     .checked(status.direct_only)
                     .on_click(cx.listener(|this, on: &bool, window, cx| {
                         this.toggle_direct_only(*on, window, cx);
@@ -749,7 +849,7 @@ fn segment(name: &'static str, chosen: bool) -> Button {
 }
 
 /// A titled group of settings.
-fn section(title: impl Into<SharedString>, cx: &App) -> Div {
+pub(crate) fn section(title: impl Into<SharedString>, cx: &App) -> Div {
     let theme = cx.theme();
     let title = title.into();
     v_flex().child(
@@ -763,7 +863,7 @@ fn section(title: impl Into<SharedString>, cx: &App) -> Div {
 
 /// One setting: what it is on the left, its control on the right (or
 /// underneath, for wide controls).
-fn row(
+pub(crate) fn row(
     title: &'static str,
     description: &'static str,
     control: AnyElement,

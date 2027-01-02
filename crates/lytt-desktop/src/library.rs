@@ -5,6 +5,7 @@ use crate::{
     row::Picture,
 };
 use atlify_heim::files::Source;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
@@ -77,7 +78,8 @@ impl Lytt {
                 Filter::InProgress => e.resume_ms() > 0,
             };
             matches
-                && (self.query.is_empty()
+                && (self.selection != Selection::Search
+                    || self.query.is_empty()
                     || [e.title.as_str(), e.by(), e.show.as_str()]
                         .iter()
                         .any(|s| s.to_lowercase().contains(&self.query)))
@@ -147,6 +149,16 @@ impl Lytt {
     }
 
     pub(crate) fn save_offline(&mut self, e: Episode, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_download(e, None, window, cx);
+    }
+
+    pub(crate) fn start_download(
+        &mut self,
+        e: Episode,
+        automatic_revision: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let id = e.id;
         if self.downloading.contains_key(&id) {
             return;
@@ -155,19 +167,37 @@ impl Lytt {
         self.downloading.insert(id, progress.clone());
         cx.notify();
         let catalog = self.player.catalog.clone();
-        cx.spawn_in(window,async move|this,cx|{
-            let success=cx.background_executor().spawn(async move{catalog.download(&e,|pct|progress.store(pct,Ordering::Relaxed)).is_ok()}).await;
-            let _=this.update_in(cx,|this,window,cx|{
+        let node = self.sync_node.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let success = cx.background_executor().spawn(async move {
+                // A settings change on either player invalidates pending automatic work.
+                if let Some(revision) = automatic_revision
+                    && !node.storage_plan(false).is_ok_and(|p| p.automatic && p.revision == revision)
+                {
+                    return true;
+                }
+                catalog.download(&e, |pct| progress.store(pct, Ordering::Relaxed)).is_ok()
+            }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.downloading.remove(&id);
-                if !success{
-                    window.push_notification(Notification::new().message("Couldn’t save the track. Check the source and free space, then try again.").with_type(NotificationType::Error),cx);
+                if !success {
+                    this.storage.retry = Some(std::time::Instant::now());
+                    let note = Notification::new()
+                        .message("Couldn’t save the track. Check the source and free space, then try again.")
+                        .with_type(NotificationType::Error);
+                    window.push_notification(note, cx);
                 }
                 cx.notify();
             });
         }).detach();
     }
 
-    fn backup_one(&mut self, id: EpisodeId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn backup_one(
+        &mut self,
+        id: EpisodeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.backing_up.insert(id) {
             return;
         }
@@ -196,7 +226,12 @@ impl Lytt {
         .detach();
     }
 
-    fn play_list(&mut self, start: Option<EpisodeId>, shuffle: bool, cx: &mut Context<Self>) {
+    pub(crate) fn play_list(
+        &mut self,
+        start: Option<EpisodeId>,
+        shuffle: bool,
+        cx: &mut Context<Self>,
+    ) {
         let mut ids: Vec<_> = self
             .episodes
             .iter()
@@ -293,6 +328,21 @@ impl Lytt {
                     .into_any_element(),
             );
         }
+        if queue && !self.episodes.is_empty() {
+            actions.push(
+                Button::new("clear-queue")
+                    .ghost()
+                    .small()
+                    .label("Clear queue")
+                    .tooltip("Keep only the current track")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.player.clear_queue();
+                        this.reload_episodes();
+                        cx.notify()
+                    }))
+                    .into_any_element(),
+            );
+        }
         if !self.episodes.is_empty() {
             actions.push(self.play_all(true, cx));
             actions.push(self.play_all(false, cx));
@@ -300,6 +350,7 @@ impl Lytt {
         let title = match self.selection {
             Selection::Audiobooks => "Audiobooks",
             Selection::Podcasts => "Podcasts",
+            Selection::Search => "Search",
             Selection::Queue => "Queue",
             _ => "Music",
         };
@@ -325,7 +376,15 @@ impl Lytt {
             .size_full()
             .child(self.plain_header(title, subtitle, actions, cx));
         if !queue {
-            let mut filters = h_flex().px_6().py_3().gap_1();
+            if self.selection == Selection::Search {
+                page = page.child(
+                    div()
+                        .px_5()
+                        .pt_3()
+                        .child(Input::new(&self.search).cleanable(true)),
+                );
+            }
+            let mut filters = h_flex().px_5().py_2().gap_1();
             for (name, filter) in [
                 ("All", Filter::All),
                 ("Offline", Filter::Offline),
@@ -351,18 +410,14 @@ impl Lytt {
                     })),
                 );
             }
-            page = page.child(
-                filters.child(div().flex_1()).child(
-                    div()
-                        .w(px(190.))
-                        .child(Input::new(&self.search).small().cleanable(true)),
-                ),
-            );
+            page = page.child(filters);
         }
         if self.episodes.is_empty() {
             let hint = if queue {
                 "Play a track or use Add to queue to line up music."
-            } else if !self.query.is_empty() || self.filter != Filter::All {
+            } else if (self.selection == Selection::Search && !self.query.is_empty())
+                || self.filter != Filter::All
+            {
                 "No matching tracks. Try All or clear your search."
             } else {
                 "Import audio files from this computer, connect your player, or download a track from Discover."
@@ -410,30 +465,38 @@ impl Lytt {
         } else {
             by.to_string()
         };
-        let save_to_home =
-            availability.local && !e.library.stored && self.player.catalog.home.enabled();
         let uploading = self.backing_up.contains(&id);
         let right = h_flex()
             .flex_none()
             .gap_1()
-            .when(save_to_home, |r| r.child(
-                Button::new(("backup",key)).ghost().small().icon(icon(if uploading { I::Clock } else { I::Home }))
-                    .disabled(uploading).tooltip(if uploading {"Backing up…"} else {"Back up to Heim"})
-                    .on_click(cx.listener(move |this,_,window,cx| this.backup_one(id,window,cx)))))
-            .when_some(progress, |row, percent| row.child(
-                h_flex().w(px(116.)).gap_1p5().text_xs()
-                .child(Progress::new(("save-progress",key)).w(px(70.)).small().value(percent as f32))
-                .child(format!("{percent}%"))
-            ))
-            .when(!save_to_home && !busy, |r| r.child(
-                h_flex()
-                    .w(px(116.))
-                    .gap_1p5()
-                    .text_xs()
-                    .text_color(t.muted_foreground)
-                    .child(icon(symbol).size_4())
-                    .child(source),
-            ))
+            .when_some(progress, |row, percent| {
+                row.child(
+                    h_flex()
+                        .w(px(116.))
+                        .gap_1p5()
+                        .text_xs()
+                        .child(
+                            Progress::new(("save-progress", key))
+                                .w(px(70.))
+                                .small()
+                                .value(percent as f32),
+                        )
+                        .child(format!("{percent}%")),
+                )
+            })
+            .when(!busy, |r| {
+                r.child(
+                    h_flex()
+                        .id(("source", key))
+                        .w_6()
+                        .justify_center()
+                        .text_color(t.muted_foreground)
+                        .child(icon(if uploading { I::Clock } else { symbol }).size_4())
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(source).build(window, cx)
+                        }),
+                )
+            })
             .child(
                 div()
                     .w(px(48.))
@@ -463,17 +526,6 @@ impl Lytt {
                                     this.save_offline(item.clone(), window, cx)
                                 })),
                         )
-                    })
-                    .when(availability.local && (e.library.stored || availability.peer_online), |row| {
-                        let title = e.title.clone();
-                        row.child(Button::new(("offline", key)).small().ghost().icon(icon(I::Check))
-                            .tooltip("Downloaded · Remove from this computer")
-                            .on_click(cx.listener(move |this,_,window,cx| {
-                                let engine=this.engine.clone();
-                                crate::dialogs::confirm(window,cx,"Remove download?", title.clone(),
-                                    "Remove this computer’s copy? The track stays in your library. You’ll need the other device to play it.",
-                                    "Remove",move|_,_|engine.delete_local(id));
-                            })))
                     }),
             )
             .child(
@@ -493,39 +545,79 @@ impl Lytt {
                         }
                     })),
             )
+            .when(queue, |row| {
+                let index = self.player.queue.iter().position(|v| *v == id).unwrap_or(0);
+                let mut controls = row;
+                for (name, direction, picture, hint, disabled) in [
+                    ("queue-up", -1, I::Up, "Move up", index == 0),
+                    (
+                        "queue-down",
+                        1,
+                        I::Down,
+                        "Move down",
+                        index + 1 >= self.player.queue.len(),
+                    ),
+                ] {
+                    controls = controls.child(
+                        Button::new((name, key))
+                            .ghost()
+                            .small()
+                            .icon(icon(picture))
+                            .tooltip(hint)
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.player.move_in_queue(id, direction);
+                                this.reload_episodes();
+                                cx.notify();
+                            })),
+                    );
+                }
+                controls
+            })
             .child(
-                Button::new(("enqueue", key))
-                    .small()
-                    .ghost()
-                    .icon(icon(if queue {
-                        I::Minus
-                    } else if queued {
-                        I::Queue
-                    } else {
-                        I::AddQueue
-                    }))
-                    .tooltip(if queue {
-                        "Remove from queue"
-                    } else if queued {
-                        "View queue"
-                    } else {
-                        "Add to queue"
+                h_flex()
+                    .gap_1()
+                    .when(!queue, |group| {
+                        group
+                            .invisible()
+                            .group_hover("track-row", |style| style.visible())
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if queue {
-                            this.player.remove(id);
-                            this.reload_episodes()
-                        } else if queued {
-                            this.select(Selection::Queue, cx)
-                        } else {
-                            this.player.enqueue(id)
-                        }
-                        cx.notify()
-                    })),
+                    .child(
+                        Button::new(("enqueue", key))
+                            .small()
+                            .ghost()
+                            .icon(icon(if queue {
+                                I::Minus
+                            } else if queued {
+                                I::Queue
+                            } else {
+                                I::AddQueue
+                            }))
+                            .tooltip(if queue {
+                                "Remove from queue"
+                            } else if queued {
+                                "View queue"
+                            } else {
+                                "Add to queue"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if queue {
+                                    this.player.remove(id);
+                                    this.reload_episodes()
+                                } else if queued {
+                                    this.select(Selection::Queue, cx)
+                                } else {
+                                    this.player.enqueue(id)
+                                }
+                                cx.notify()
+                            })),
+                    )
+                    .child(self.row_playlist_controls(e, cx)),
             )
-            .child(self.row_playlist_controls(e, cx));
+            .child(self.track_actions(e, cx));
         h_flex()
             .id(("track", key))
+            .group("track-row")
             .h(px(ROW_HEIGHT))
             .w_full()
             .px_5()
@@ -567,6 +659,45 @@ impl Lytt {
             )
             .child(right)
             .into_any_element()
+    }
+
+    fn track_actions(&self, e: &Episode, cx: &Context<Self>) -> AnyElement {
+        let id = e.id;
+        let current = self.player.id() == Some(id);
+        let status = self.player.catalog.availability(e);
+        let phone = self.player.catalog.phone_download(e);
+        let allowed = self.storage.phone.as_ref().is_some_and(|p| p.manageable);
+        let local = e.library.pinned
+            && status.local
+            && !current
+            && (e.library.stored || status.peer_online);
+        let remote = phone && (e.library.stored || status.local);
+        let both = local && remote && e.library.stored;
+        let backup = status.local && !e.library.stored && self.player.catalog.home.enabled();
+        let weak = cx.entity().downgrade();
+        Button::new(("track-menu",id as u64)).small().ghost().icon(icon(I::More)).tooltip("Track options")
+        .dropdown_menu_with_anchor(Anchor::TopRight,move|menu,_,_|{
+            let action=|name:&'static str,op:fn(&mut Lytt,EpisodeId,&mut Window,&mut Context<Lytt>)|{
+                let weak=weak.clone();
+                PopupMenuItem::new(name).on_click(move|_,window,cx|{
+                    let _=weak.update(cx,|this,cx|op(this,id,window,cx));
+                })
+            };
+            let mut menu=menu.item(action("Play next", |this,id,_,cx|{this.player.play_next(id);this.reload_episodes();cx.notify()})
+                .icon(icon(I::NextInQueue)).disabled(current||status.preferred().is_none()))
+              .item(action("Play last in queue",|this,id,_,cx|{this.player.enqueue(id);this.reload_episodes();cx.notify()})
+                 .disabled(current || status.preferred().is_none()));
+            if backup {menu=menu.separator().item(action("Back up to Heim",|this,id,w,cx|this.backup_one(id,w,cx)));}
+            if local || remote { menu=menu.separator(); }
+            if local {menu=menu.item(action("Remove from this computer",|this,id,w,cx|this.remove_copies(id,true,false,w,cx)));}
+            if remote && allowed {
+                menu=menu.item(action("Remove from phone",|this,id,w,cx|this.remove_copies(id,false,true,w,cx)));
+                if both {menu=menu.item(action("Remove both downloads",|this,id,w,cx|this.remove_copies(id,true,true,w,cx)));}
+            } else if remote {
+                menu=menu.item(action("Manage phone storage…",|this,_,_,cx|this.preferences(crate::settings::Page::Storage,cx)));
+            }
+            menu
+        }).into_any_element()
     }
 
     pub fn now_playing(&self, cx: &Context<Self>) -> AnyElement {
@@ -617,7 +748,7 @@ impl Lytt {
                     .ghost()
                     .small()
                     .icon(icon(I::Previous))
-                    .tooltip("Previous track")
+                    .tooltip("Previous track · Ctrl+←")
                     .disabled(!ready)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.player.view.pos > 3000
@@ -647,7 +778,7 @@ impl Lytt {
                     .ghost()
                     .small()
                     .icon(icon(I::Next))
-                    .tooltip("Next track")
+                    .tooltip("Next track · Ctrl+→")
                     .disabled(!ready)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.player.step(1, false);

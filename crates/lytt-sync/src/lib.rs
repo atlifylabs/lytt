@@ -8,7 +8,9 @@ pub mod heim;
 pub mod library;
 pub mod mobile;
 mod playback;
+pub mod storage;
 pub use lytt_proto::Playing;
+pub use lytt_proto::StoragePlan;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1264,7 +1266,9 @@ async fn dispatch_request_async(
     req: WireRequest,
 ) -> WireResponse {
     match req {
-        WireRequest::ListFiles
+        WireRequest::Storage { .. }
+        | WireRequest::RemoveDownload { .. }
+        | WireRequest::ListFiles
         | WireRequest::PutFile { .. }
         | WireRequest::DeleteFile { .. }
         | WireRequest::GetFile { .. }
@@ -1365,6 +1369,13 @@ fn dispatch_request(
                         return WireResponse::Error("player is no longer active".into());
                     }
                     inner.playback.lock().unwrap().respond(claim)
+                }
+                WireRequest::Storage { .. } | WireRequest::RemoveDownload { .. } => {
+                    storage::request(inner, remote_id, other).unwrap_or_else(|_| {
+                        WireResponse::Error(
+                            "Check the connection, permissions and latest storage settings".into(),
+                        )
+                    })
                 }
                 WireRequest::ListFiles => handle_list_files(inner),
                 WireRequest::PutFile { rel_path, bytes } => {
@@ -1839,6 +1850,29 @@ mod tests {
         rt.block_on(start_local_node(&phone));
         let ticket = desktop.begin_pairing(120)?;
         rt.block_on(phone.pair_with_ticket_and_addr(&ticket.ticket, Some(addr)))?;
+        let mut local_plan = phone.storage_plan(false)?;
+        assert!(!local_plan.manageable);
+        let mut pending = rt.block_on(desktop.peer_storage(None))?;
+        pending.automatic = true;
+        assert!(rt.block_on(desktop.peer_storage(Some(pending))).is_err());
+        local_plan.manageable = true;
+        let mut stale = local_plan.clone();
+        stale.pairing.push_str("-old");
+        assert!(phone.set_storage(&stale).is_err());
+        assert!(!phone.storage_plan(false)?.manageable);
+        let mut granted = phone.set_storage(&local_plan)?;
+        let mut update = rt.block_on(desktop.peer_storage(None))?;
+        assert!(!granted.pairing.is_empty() && update.pairing.is_empty());
+        granted.pairing.clear();
+        assert_eq!(granted, update);
+        update.limit_mib = 512;
+        update.automatic = true;
+        let changed = rt.block_on(desktop.peer_storage(Some(update.clone())))?;
+        assert!(rt.block_on(desktop.peer_storage(Some(update))).is_err());
+        let mut persisted = phone.storage_plan(false)?;
+        persisted.pairing.clear();
+        assert_eq!(changed, persisted);
+        assert!(changed.automatic && changed.limit_mib == 512);
         let playing = Playing {
             id: id.clone(),
             position_ms: 5090,
@@ -1861,9 +1895,9 @@ mod tests {
         assert!(rt.block_on(phone.peer_playback(None))?.is_none());
         phone.publish_playback(Some(playing.clone()));
         rt.block_on(desktop.peer_playback(Some(id)))?;
-        let mut changed = playing;
-        changed.id = "a".repeat(64);
-        assert!(!phone.publish_playback(Some(changed)));
+        let mut switched = playing.clone();
+        switched.id = "a".repeat(64);
+        assert!(!phone.publish_playback(Some(switched)));
         let app = mobile::Library::new(&root);
         let refresh = || -> Result<serde_json::Value> {
             Ok(serde_json::from_str(&app.update(
@@ -1904,6 +1938,37 @@ mod tests {
         app.save(&phone, rt.clone(), id)?;
         assert_eq!(refresh()?["tracks"][0]["downloaded"], true);
         assert_eq!(std::fs::read(&path)?, data);
+        assert!(
+            rt.block_on(desktop.remove_peer_download("not-a-track", &changed))
+                .is_err()
+        );
+        assert!(path.is_file());
+        let mut other = changed.clone();
+        other.device.push_str("-other");
+        assert!(
+            rt.block_on(desktop.remove_peer_download(id, &other))
+                .is_err()
+        );
+        phone.publish_playback(Some(playing.clone()));
+        assert!(
+            rt.block_on(desktop.remove_peer_download(id, &changed))
+                .is_err()
+        );
+        assert!(path.is_file());
+        phone.publish_playback(None);
+        rt.block_on(desktop.remove_peer_download(id, &changed))?;
+        assert!(!path.exists() && original.exists() && local.exists());
+        assert!(phone.excluded_downloads()?.contains(id));
+        app.save(&phone, rt.clone(), id)?;
+        assert!(!phone.excluded_downloads()?.contains(id));
+        let mut revoke = changed.clone();
+        revoke.manageable = false;
+        phone.set_storage(&revoke)?;
+        assert!(
+            rt.block_on(desktop.remove_peer_download(id, &changed))
+                .is_err()
+        );
+        assert!(path.exists());
         // A newly available copy invalidates the computer's cached revision.
         assert_eq!(rt.block_on(desktop.catalog())?.1.len(), 2);
         app.remove(&phone, &rt, id)?;

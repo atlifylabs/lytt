@@ -275,7 +275,7 @@ impl Library {
             })
             .collect();
         Ok(
-            serde_json::json!({"tracks":cards,"home":online,"error":error,"sources":sources})
+            serde_json::json!({"tracks":cards,"home":online,"error":error,"sources":sources,"excluded":node.excluded_downloads()?})
                 .to_string(),
         )
     }
@@ -349,10 +349,21 @@ impl Library {
         );
         tmp.as_file().sync_all()?;
         tmp.persist_noclobber(dest)?;
+        node.exclude_download(id, false)?;
         Ok(())
     }
     pub fn remove(&self, node: &LyttSyncNode, rt: &Runtime, id: &str) -> Result<()> {
+        self.remove_checked(node, id, |key| rt.block_on(node.open_audio(key)), || Ok(()))
+    }
+    pub(super) fn remove_checked(
+        &self,
+        node: &LyttSyncNode,
+        id: &str,
+        open: impl FnOnce(&str) -> Result<crate::audio::PeerAudio>,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let t = self.lookup(id)?;
+        ensure!(self.saved(&t).is_file());
         let (peer, backed_up): (Option<String>, bool) =
             self.db()?
                 .query_row("SELECT peer,confirmed FROM tracks WHERE id=?", [id], |r| {
@@ -364,9 +375,11 @@ impl Library {
                 peer.is_some() && peer == node.status().active_peer_id,
                 "computer offline"
             );
-            let source = rt.block_on(node.open_audio(&format!("Shared/{}", name(&t))))?;
+            let source = open(&format!("Shared/{}", name(&t)))?;
             ensure!(source.size() == t.size, "no other known copy");
         }
+        authorize()?;
+        node.exclude_download(id, true)?;
         std::fs::remove_file(self.saved(&t))?;
         Ok(())
     }

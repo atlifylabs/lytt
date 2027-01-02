@@ -61,6 +61,20 @@ impl Store {
         Ok(self.conn().query_row("SELECT count(*) FILTER (WHERE state IN ('queued','downloading','processing')), count(*) FILTER (WHERE state='failed') FROM episodes",[], |r|Ok((r.get(0)?,r.get(1)?)))?)
     }
 
+    /// Remove a managed download only if the catalog and file still match
+    /// what was verified before the device-specific confirmation completed.
+    pub fn remove_verified_download(&self, e: &Episode) -> Result<()> {
+        let path = e.local_path.as_ref().context("Missing download")?;
+        let stamp = file_stamp(path)?;
+        ensure!(e.library.file_stamp.as_ref() == Some(&stamp));
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        ensure!(tx.execute("UPDATE episodes SET state='available', local_path=NULL, pinned=0, file_stamp=NULL WHERE id=?1 AND audio_id=?2 AND local_path=?3 AND file_stamp=?4 AND pinned=1 AND (device_path IS NOT NULL OR EXISTS (SELECT 1 FROM audio_files WHERE digest=?2 AND confirmed=1))",
+          params![e.id,e.library.audio_id,path.to_string_lossy(),stamp])?==1,"Track changed");
+        fs::remove_file(path)?;
+        tx.commit()?;
+        Ok(())
+    }
     pub fn detach_phone(&self, id: EpisodeId) -> Result<()> {
         // Retain the path but do not put it straight back into the send queue.
         self.conn().execute("UPDATE episodes SET device_path=NULL,remove_pending=0,sent_at=NULL,state='available' WHERE id=?1",[id])?;
@@ -384,7 +398,32 @@ mod tests {
         let ep = db.library()?.pop().unwrap();
         assert!(ep.library.pinned && ep.library.liked);
         assert_eq!(ep.resume_ms(), 12345);
-        assert_eq!(fs::read(ep.local_path.unwrap())?, b"audio");
+        let local = ep.local_path.as_ref().unwrap();
+        assert_eq!(fs::read(local)?, b"audio");
+        db.conn()
+            .execute("UPDATE audio_files SET confirmed=0 WHERE digest='abc'", [])?;
+        assert!(
+            db.remove_verified_download(&ep).is_err(),
+            "keep the last copy"
+        );
+        assert!(local.is_file());
+        db.conn()
+            .execute("UPDATE audio_files SET confirmed=1 WHERE digest='abc'", [])?;
+        db.remove_verified_download(&ep)?;
+        assert!(!local.exists());
+        assert_eq!(order(), before);
+        let saved = db.episode(ep.id)?.unwrap();
+        assert!(saved.local_path.is_none() && saved.library.stored && saved.library.liked);
+        assert_eq!(saved.resume_ms(), 12345);
+
+        let mut t = staging(dir.path())?;
+        io::Write::write_all(&mut t, b"audio")?;
+        db.keep_file(t, "mp3", &track, Some(ep.id))?;
+        let replaced = db.episode(ep.id)?.unwrap();
+        let path = replaced.local_path.as_ref().unwrap();
+        fs::write(path, b"edited")?;
+        assert!(db.remove_verified_download(&replaced).is_err());
+        assert_eq!(fs::read(path)?, b"edited");
         assert_eq!(fs::read(dir.path().join("Test.mp3"))?, b"original");
         Ok(())
     }

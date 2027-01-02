@@ -48,7 +48,9 @@ internal fun HeimScreen(onBack: () -> Unit) {
         if (uri != null) action("import", uri)
     }
     var confirmAll by remember { mutableStateOf(false) }
-    val automatic = remember(revision) { AudioPolicy.automatic(context) }
+    val plan by SharedAudio.myStorage.collectAsState()
+    LaunchedEffect(Unit) { SharedAudio.refreshStorage(context, false) }
+    val automatic = plan?.backup == true
     val batchStatus by SharedAudio.batchStatus.collectAsState()
     if (confirmAll) {
         androidx.activity.compose.BackHandler { confirmAll = false }
@@ -59,7 +61,7 @@ internal fun HeimScreen(onBack: () -> Unit) {
             "Back up ${missing.size} tracks ($size) and new files in Music, Podcasts and Audiobooks on Wi-Fi. Includes tags and artwork. Check free space in Heim first. Deleting phone copies leaves backups on Heim.",
             "Enable", { confirmAll = false }, {
                 SharedAudio.batchStatus.value = ""
-                AudioPolicy.setAutomatic(context, true)
+                plan?.let { SharedAudio.updateStorage(context, it.copy(backup = true)) }
                 confirmAll = false
             })
         return
@@ -77,7 +79,7 @@ internal fun HeimScreen(onBack: () -> Unit) {
                     SettingsSwitchRow("Back up all to Heim", automatic) {
                         if (it) confirmAll = true else {
                             SharedAudio.batchStatus.value = ""
-                            AudioPolicy.setAutomatic(context, false)
+                            plan?.let { current -> SharedAudio.updateStorage(context, current.copy(backup = false)) }
                         }
                     }
                     SettingsNavRow(title = "Sync audio now",

@@ -9,11 +9,6 @@ internal object AudioPolicy {
     fun cellular(context: Context) = prefs(context).getBoolean("cellular", false)
     fun setCellular(context: Context, on: Boolean) = prefs(context).edit().putBoolean("cellular", on).apply()
     fun automatic(context: Context) = prefs(context).getBoolean("automatic", false)
-    fun setAutomatic(context: Context, on: Boolean) {
-        prefs(context).edit().putBoolean("automatic", on).apply()
-        SharedAudio.refresh()
-    }
-
     // Wi-Fi can be local-only. Do not require Internet validation to reach Heim.
     fun localTransport(wifi: Boolean, wired: Boolean, cellular: Boolean) = !cellular && (wifi || wired)
     fun localRoute(context: Context): Boolean {

@@ -10,6 +10,7 @@ mod format;
 mod handoff;
 mod icons;
 mod iroh_peer;
+mod keys;
 mod library;
 #[cfg(test)]
 mod library_tests;
@@ -18,6 +19,7 @@ mod player;
 mod row;
 mod settings;
 mod sidebar;
+mod storage;
 mod theme;
 
 use std::sync::Arc;
@@ -119,7 +121,6 @@ fn main() {
         })
         .detach();
         theme::install(cx, engine.settings().theme);
-        app::bind_keys(cx);
 
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

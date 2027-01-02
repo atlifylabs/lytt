@@ -13,7 +13,7 @@ use lytt_core::{Feed, Playlist};
 use crate::app::{Lytt, Selection};
 use crate::format;
 
-pub const SIDEBAR_WIDTH: f32 = 256.0;
+pub const SIDEBAR_WIDTH: f32 = 196.0;
 
 /// A square cover image, or the show's initial when there is none.
 pub fn cover(image: Option<&std::path::Path>, title: &str, side: f32, cx: &App) -> AnyElement {
@@ -45,6 +45,47 @@ impl Lytt {
     pub(crate) fn render_title_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let refreshing = self.refreshing > 0;
+        let phone = self.phone_connected();
+        let home = self.player.catalog.online();
+        let status_button = |id: &'static str, symbol, connected: bool, hint: String, page| {
+            div()
+                .relative()
+                .child(
+                    Button::new(id)
+                        .ghost()
+                        .small()
+                        .icon(crate::icons::icon(symbol))
+                        .tooltip(hint)
+                        .on_click(cx.listener(move |this, _, _, cx| this.preferences(page, cx))),
+                )
+                .when(connected, |wrap| {
+                    wrap.child(
+                        div()
+                            .absolute()
+                            .right_0()
+                            .bottom_0()
+                            .size_2()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.background)
+                            .bg(rgb(if theme.is_dark() { 0x30a46c } else { 0x15803d })),
+                    )
+                })
+        };
+        let phone_tip = if phone {
+            format!("Phone connected · {}", format::device_line(&self.device))
+        } else if self.paired_peers.is_empty() {
+            "Pair a phone".into()
+        } else {
+            "Phone offline".into()
+        };
+        let home_tip = if home {
+            "Heim audio connected"
+        } else if self.player.catalog.home.enabled() {
+            "Heim audio offline"
+        } else {
+            "Connect Heim audio"
+        };
         TitleBar::new()
             .child(
                 h_flex()
@@ -75,12 +116,26 @@ impl Lytt {
                     // never sees the mouse being released.
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(status_button(
+                        "phone-status",
+                        crate::icons::LyttIcon::Smartphone,
+                        phone,
+                        phone_tip,
+                        crate::settings::Page::Devices,
+                    ))
+                    .child(status_button(
+                        "home-status",
+                        crate::icons::LyttIcon::Home,
+                        home,
+                        home_tip.into(),
+                        crate::settings::Page::Storage,
+                    ))
+                    .child(div().h_4().mx_1().w(px(1.)).bg(theme.border))
                     .child(
                         Button::new("add")
-                            .primary()
+                            .ghost()
                             .small()
                             .icon(crate::icons::icon(crate::icons::LyttIcon::Plus))
-                            .label("Add")
                             .tooltip("Add a podcast, channel or link (Ctrl+N)")
                             .on_click(cx.listener(|this, _, window, cx| this.open_add(window, cx))),
                     )
@@ -117,14 +172,24 @@ impl Lytt {
 
     pub(crate) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::icons::LyttIcon as I;
-        let mut nav = v_flex().p_2().gap_0p5();
+        let mut nav = v_flex().p_2().gap_0p5().child(self.nav_item(
+            "search",
+            I::Search,
+            "Search",
+            Some(format!("{}K", crate::keys::COMMAND)),
+            Selection::Search,
+            cx,
+        ));
         for (id, picture, label, page) in [
             ("music", I::Music, "Music", Selection::Music),
             ("podcasts", I::AudioLines, "Podcasts", Selection::Podcasts),
             ("books", I::Book, "Audiobooks", Selection::Audiobooks),
             ("playlists", I::Queue, "Playlists", Selection::Playlists),
+            ("queue", I::AddQueue, "Queue", Selection::Queue),
         ] {
-            nav = nav.child(self.nav_item(id, picture, label, None, page, cx));
+            let count = (page == Selection::Queue && !self.player.queue.is_empty())
+                .then(|| self.player.queue.len().to_string());
+            nav = nav.child(self.nav_item(id, picture, label, count, page, cx));
         }
         let (active, failed) = self.download_counts;
         if active + failed > 0 {
@@ -153,25 +218,41 @@ impl Lytt {
                 Selection::Latest,
                 cx,
             ))
-            .when(
-                !self.feeds.is_empty()
-                    && matches!(self.selection, Selection::Latest | Selection::Feed(_)),
-                |list| {
-                    list.child(
-                        div()
-                            .px_2()
-                            .pt_3()
-                            .pb_1()
-                            .child(crate::theme::mono_eyebrow("Subscriptions", cx)),
-                    )
-                    .children(
+            .when(!self.feeds.is_empty(), |list| {
+                let open = self.sources_open;
+                let hover = cx.theme().sidebar_accent;
+                list.child(
+                    h_flex()
+                        .id("toggle-sources")
+                        .cursor_pointer()
+                        .px_2()
+                        .h_8()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .rounded_md()
+                        .hover(|s| s.bg(hover))
+                        .child(crate::icons::icon(if open { I::Down } else { I::Right }).size_4())
+                        .child(div().flex_1().child("Sources"))
+                        .child(self.feeds.len().to_string())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sources_open = !this.sources_open;
+                            let _ = this.engine.library_store().set_note(
+                                "sources-open",
+                                if this.sources_open { "true" } else { "false" },
+                            );
+                            cx.notify()
+                        })),
+                )
+                .when(open, |list| {
+                    list.children(
                         self.feeds
                             .iter()
                             .map(|feed| self.feed_item(feed, cx).into_any_element())
                             .collect::<Vec<_>>(),
                     )
-                },
-            );
+                })
+            });
         let theme = cx.theme();
         v_flex()
             .w(px(SIDEBAR_WIDTH))
@@ -183,7 +264,6 @@ impl Lytt {
             .child(nav)
             .child(div().mx_4().mb_2().h(px(1.)).bg(theme.sidebar_border))
             .child(list)
-            .child(self.render_device_card(cx))
     }
 
     pub(crate) fn playlists_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -283,7 +363,14 @@ impl Lytt {
                         .child(badge),
                 )
             })
-            .on_click(cx.listener(move |this, _, _, cx| this.select(target, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if target == Selection::Search {
+                    this.find_track(window, cx)
+                } else {
+                    this.focus.focus(window, cx);
+                    this.select(target, cx)
+                }
+            }))
     }
 
     fn playlist_item(&self, pl: &Playlist, cx: &mut Context<Self>) -> impl IntoElement {
@@ -379,56 +466,5 @@ impl Lytt {
                 )
             })
             .on_click(cx.listener(move |this, _, _, cx| this.select(Selection::Feed(id), cx)))
-    }
-
-    fn render_device_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme();
-        let connected = self.phone_connected();
-        let paired = !self.paired_peers.is_empty();
-        let home = &self.player.catalog;
-        let summary = match (connected, home.online()) {
-            (true, true) => "Phone and Heim online",
-            (true, false) => "Phone online",
-            (false, true) => "Heim online",
-            (false, false) if paired || home.home.configured() => "No active connections",
-            _ => "Connect a phone or Heim",
-        };
-        let help = if connected {
-            format::device_line(&self.device)
-        } else {
-            "Manage devices and audio backup".to_owned()
-        };
-        v_flex()
-            .p_2()
-            .gap_1()
-            .flex_none()
-            .border_t_1()
-            .border_color(t.sidebar_border)
-            .child(
-                Button::new("connected-apps")
-                    .small()
-                    .ghost()
-                    .w_full()
-                    .label(summary)
-                    .tooltip(help)
-                    .icon(crate::icons::icon(if connected {
-                        crate::icons::LyttIcon::Smartphone
-                    } else {
-                        crate::icons::LyttIcon::Home
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| this.select(Selection::Settings, cx))),
-            )
-            .when(!paired, |v| {
-                v.child(
-                    Button::new("pair-phone-sidebar")
-                        .small()
-                        .w_full()
-                        .icon(crate::icons::icon(crate::icons::LyttIcon::QrCode))
-                        .label("Pair phone")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.start_pairing(window, cx)),
-                        ),
-                )
-            })
     }
 }

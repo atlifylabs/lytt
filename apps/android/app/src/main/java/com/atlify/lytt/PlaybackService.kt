@@ -597,7 +597,7 @@ class PlaybackService : Service() {
             val copy = track.copyInfo
             if (copy != null && !java.io.File(track.path).isFile) {
                 if (!AudioPolicy.canStream(this)) { failed(); return }
-                val stream = SharedAudio.Source(applicationContext, copy)
+                val stream = SharedAudio.Source(applicationContext, copy, java.io.File(track.path))
                 source = stream
                 mp.setDataSource(stream)
             } else mp.setDataSource(track.path)

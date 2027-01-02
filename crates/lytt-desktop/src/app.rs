@@ -26,37 +26,11 @@ use gpui_kit::component::{
     slider::{SliderEvent, SliderState},
 };
 
-actions!(
-    lytt,
-    [AddLink, RefreshAll, ShowLatest, ShowPhone, ShowSettings,]
-);
-
-pub fn bind_keys(cx: &mut App) {
-    #[cfg(target_os = "macos")]
-    let bindings = [
-        KeyBinding::new("cmd-n", AddLink, Some("Lytt")),
-        KeyBinding::new("cmd-r", RefreshAll, Some("Lytt")),
-        KeyBinding::new("f5", RefreshAll, Some("Lytt")),
-        KeyBinding::new("cmd-1", ShowLatest, Some("Lytt")),
-        KeyBinding::new("cmd-2", ShowPhone, Some("Lytt")),
-        KeyBinding::new("cmd-,", ShowSettings, Some("Lytt")),
-    ];
-    #[cfg(not(target_os = "macos"))]
-    let bindings = [
-        KeyBinding::new("ctrl-n", AddLink, Some("Lytt")),
-        KeyBinding::new("ctrl-r", RefreshAll, Some("Lytt")),
-        KeyBinding::new("f5", RefreshAll, Some("Lytt")),
-        KeyBinding::new("ctrl-1", ShowLatest, Some("Lytt")),
-        KeyBinding::new("ctrl-2", ShowPhone, Some("Lytt")),
-        KeyBinding::new("ctrl-,", ShowSettings, Some("Lytt")),
-    ];
-    cx.bind_keys(bindings);
-}
-
-pub const ROW_HEIGHT: f32 = 68.0;
+pub const ROW_HEIGHT: f32 = 56.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
+    Search,
     Music,
     Podcasts,
     Audiobooks,
@@ -88,6 +62,10 @@ pub struct ProgressInfo {
 }
 
 pub struct Lytt {
+    pub(crate) settings_page: crate::settings::Page,
+    pub(crate) sources_open: bool,
+    pub(crate) storage: crate::storage::StorageView,
+    pub(crate) search_return: Selection,
     pub(crate) player: Player,
     pub(crate) filter: Filter,
     pub(crate) query: String,
@@ -129,7 +107,7 @@ pub struct Lytt {
     pub(crate) pairing_expires_at_ms: u64,
     pub(crate) copied_key: Option<&'static str>,
     add: Entity<AddDialog>,
-    focus: FocusHandle,
+    pub(crate) focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
     _events: Task<()>,
     _sync_tick: Task<()>,
@@ -182,7 +160,7 @@ impl Lytt {
         let audio_panel = cx.new(|cx| {
             atlify_gpui::home::HomePanel::new(
                 catalog.home.clone(),
-                "Lytt audio (lytt-media) lets you play from Heim and save files there. Choose Back up all to Heim below or use the home icon on a track.",
+                "Stream and download from Heim. Use a track’s ••• menu for one backup, or enable Back up all to Heim in Storage.",
                 move || {
                     let report = catalog.sync()?;
                     // A progress failure must leave audio available.
@@ -202,7 +180,17 @@ impl Lytt {
                 .step(1.)
                 .default_value(player.volume * 100.)
         });
+        let weak = cx.entity().downgrade();
         let subscriptions = vec![
+            cx.intercept_keystrokes(move |ev: &KeystrokeEvent, window, cx| {
+                if !window.has_active_dialog(cx)
+                    && weak
+                        .update(cx, |this, cx| this.keyboard(&ev.keystroke, window, cx))
+                        .unwrap_or(false)
+                {
+                    cx.stop_propagation();
+                }
+            }),
             cx.subscribe(&search, |this: &mut Self, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.query = input.read(cx).value().trim().to_lowercase();
@@ -271,6 +259,7 @@ impl Lytt {
                     this.sync_status = next_status;
                     this.paired_peers = next_peers;
                     this.update_players(cx);
+                    this.poll_storage(window, cx);
 
                     if this.pairing_ticket.is_some() {
                         let expired = atlify_identity::now_epoch_ms() >= this.pairing_expires_at_ms;
@@ -346,7 +335,7 @@ impl Lytt {
         let home_panel = cx.new(|cx| {
             atlify_gpui::home::HomePanel::new(
                 home.clone(),
-                "Lytt progress (lytt) lets this computer resume podcasts and audiobooks from the phone. It shares positions separately from audio files.",
+                "Lytt progress lets this computer resume podcasts and audiobooks from the phone. It shares listening positions separately from audio files.",
                 move || {
                     let (report, _) = runtime.block_on(lytt_sync::heim::sync(&home, &Default::default(), false))?;
                     apply_home_positions(&checkpoints, &home)?;
@@ -376,8 +365,18 @@ impl Lytt {
             download_counts: engine.library_store().download_counts().unwrap_or_default(),
             feeds: engine.feeds(),
             playlists: engine.playlists(),
+            sources_open: engine
+                .library_store()
+                .note("sources-open")
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("true"),
             engine,
             selection: Selection::Music,
+            settings_page: crate::settings::Page::General,
+            storage: Default::default(),
+            search_return: Selection::Music,
             episodes: Vec::new(),
             row_sizes: Rc::new(Vec::new()),
             list_scroll: VirtualListScrollHandle::new(),
@@ -433,10 +432,14 @@ impl Lytt {
                 self.select(Selection::Feed(id), cx);
             }
             Event::EpisodesChanged => {
+                self.player.refresh_active();
                 self.reload_episodes();
                 self.count_waiting();
             }
             Event::EpisodeChanged(id) => {
+                if self.player.id() == Some(id) {
+                    self.player.refresh_active();
+                }
                 let fresh = self.engine.episode(id);
                 if fresh.as_ref().is_none_or(|e| !e.state.is_busy()) {
                     self.progress.remove(&id);
@@ -449,6 +452,7 @@ impl Lytt {
                         if matches!(
                             self.selection,
                             Selection::Transfers
+                                | Selection::Search
                                 | Selection::Music
                                 | Selection::Podcasts
                                 | Selection::Audiobooks
@@ -515,9 +519,11 @@ impl Lytt {
 
     pub(crate) fn reload_episodes(&mut self) {
         self.episodes = match self.selection {
-            Selection::Music | Selection::Podcasts | Selection::Audiobooks | Selection::Queue => {
-                self.library_items()
-            }
+            Selection::Search
+            | Selection::Music
+            | Selection::Podcasts
+            | Selection::Audiobooks
+            | Selection::Queue => self.library_items(),
             Selection::Latest => self.engine.latest(200),
             Selection::Transfers => self
                 .engine
@@ -591,6 +597,10 @@ impl Lytt {
         // Leaving a feed clears its "new" markers: they have been seen.
         if let Selection::Feed(id) = self.selection {
             self.engine.mark_seen(id);
+        }
+        if selection == Selection::Search {
+            self.search_return = self.selection;
+            self.filter = Filter::All;
         }
         if selection == Selection::Music && self.filter == Filter::InProgress {
             self.filter = Filter::All;
@@ -885,16 +895,16 @@ impl Lytt {
         let note = if feed.downloaded_count > 0 {
             "Episodes that are already on the phone stay there, and stay listed."
         } else {
-            "You can subscribe again at any time."
+            "You can add this source again at any time."
         };
         let engine = self.engine.clone();
         confirm(
             window,
             cx,
-            "Unsubscribe?",
+            "Remove source?",
             feed.title.clone(),
             note,
-            "Unsubscribe",
+            "Remove source",
             move |_, _| engine.remove_feed(id),
         );
     }
@@ -914,18 +924,6 @@ impl Render for Lytt {
             .id("lytt")
             .key_context("Lytt")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &AddLink, window, cx| this.open_add(window, cx)))
-            .on_action(cx.listener(|this, _: &RefreshAll, _, cx| {
-                this.engine.refresh_all();
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ShowLatest, _, cx| this.select(Selection::Music, cx)))
-            .on_action(
-                cx.listener(|this, _: &ShowPhone, _, cx| this.select(Selection::Transfers, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &ShowSettings, _, cx| this.select(Selection::Settings, cx)),
-            )
             .size_full()
             .flex()
             .flex_col()

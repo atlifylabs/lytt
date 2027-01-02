@@ -18,6 +18,11 @@ fn valid(s: &Playing) -> bool {
 }
 
 impl Live {
+    pub(super) fn using(&self, id: &str) -> bool {
+        self.state.as_ref().is_some_and(|(track, stamp)| {
+            track.id == id && track.playing && stamp.elapsed() <= Duration::from_secs(8)
+        })
+    }
     pub(super) fn respond(&mut self, claim: Option<String>) -> WireResponse {
         let Some((state, updated)) = &self.state else {
             return WireResponse::Playback(None);

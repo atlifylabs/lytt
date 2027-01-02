@@ -151,6 +151,7 @@ private sealed interface Screen {
     data object ConfirmClearQueue : Screen
     data object NeedWriteAccess : Screen
     data object Settings : Screen
+    data object Storage : Screen
     data object Heim : Screen
     data object DesktopSync : Screen
     data object ScanDesktopQr : Screen
@@ -570,10 +571,15 @@ fun MusicApp(
                 onAppearanceChange = onAppearanceChange,
                 onOpenDesktopSync = { push(Screen.DesktopSync) },
                 onHome = { push(Screen.Heim) },
+                onStorage = { push(Screen.Storage) },
                 canWriteFiles = canWriteFiles,
                 onOpenAllFilesSettings = onOpenAllFilesSettings,
                 onBack = { pop() },
             )
+            return
+        }
+        Screen.Storage -> {
+            StorageScreen(syncState.connectedCount > 0) { pop() }
             return
         }
         Screen.Heim -> {
@@ -2359,6 +2365,7 @@ private fun SettingsScreen(
     syncState: UiSyncState,
     onAppearanceChange: (AtlifyAppearance) -> Unit,
     onOpenDesktopSync: () -> Unit,
+    onStorage: () -> Unit,
     onHome: () -> Unit,
     canWriteFiles: Boolean,
     onOpenAllFilesSettings: () -> Unit,
@@ -2394,6 +2401,7 @@ private fun SettingsScreen(
             val audioOn = remember(revision) { SharedAudio.enabled(context) }
             val active = listOfNotNull("Audio".takeIf { audioOn }, "Progress".takeIf { home.enabled })
             SettingsNavRow(title = "Heim", detail = active.joinToString(" · ").ifBlank { "Set up or manage sync" }, onClick = onHome)
+            SettingsNavRow(title = "Storage", detail = "Downloads, limits and backup", onClick = onStorage)
             var cellular by remember { mutableStateOf(AudioPolicy.cellular(context)) }
             SettingsSwitchRow("Stream on cellular", cellular) {
                 AudioPolicy.setCellular(context, it)

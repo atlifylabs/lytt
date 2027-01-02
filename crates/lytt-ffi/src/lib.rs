@@ -175,6 +175,27 @@ impl LyttNode {
             .map_err(ffi_err)?;
         serde_json::to_string(&remote).map_err(ffi_err)
     }
+    /// Each update carries the device and revision returned by the last read.
+    pub fn storage_plan(
+        &self,
+        peer: bool,
+        initial_backup: bool,
+        change: String,
+    ) -> Result<String, LyttFfiError> {
+        let update = if change.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_str::<lytt_sync::StoragePlan>(&change).map_err(ffi_err)?)
+        };
+        let plan = if peer {
+            self.rt.block_on(self.node.peer_storage(update))
+        } else if let Some(next) = update {
+            self.node.set_storage(&next)
+        } else {
+            self.node.storage_plan(initial_backup)
+        };
+        serde_json::to_string(&plan.map_err(ffi_err)?).map_err(ffi_err)
+    }
     pub fn enable_audio(&self, enabled: bool) -> Result<(), LyttFfiError> {
         self.audio.home.set_enabled(enabled).map_err(ffi_err)
     }

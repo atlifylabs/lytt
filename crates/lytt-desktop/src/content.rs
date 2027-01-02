@@ -21,9 +21,11 @@ impl Lytt {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let body = match self.selection {
-            Selection::Music | Selection::Podcasts | Selection::Audiobooks | Selection::Queue => {
-                self.library_page(cx)
-            }
+            Selection::Search
+            | Selection::Music
+            | Selection::Podcasts
+            | Selection::Audiobooks
+            | Selection::Queue => self.library_page(cx),
             Selection::Settings => self.render_settings(window, cx).into_any_element(),
             Selection::Feed(_) => match self.selected_feed().cloned() {
                 Some(feed) => v_flex()
@@ -208,9 +210,8 @@ impl Lytt {
     ) -> impl IntoElement {
         let theme = cx.theme();
         h_flex()
-            .px_8()
-            .pt_7()
-            .pb_5()
+            .px_6()
+            .py_4()
             .gap_4()
             .items_end()
             .bg(theme.popover)
@@ -374,7 +375,7 @@ impl Lytt {
                         Button::new("unsubscribe")
                             .ghost()
                             .small()
-                            .label("Unsubscribe")
+                            .label("Remove source")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.confirm_unsubscribe(id, window, cx)
                             })),
