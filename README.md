@@ -48,10 +48,10 @@ On Android, **Settings → Stream on cellular** is off by default. Wi-Fi and Eth
 
 The phone and Heim icons at the top left show connection status. Hover for details or select an icon to open its settings. A green dot means the connection is live.
 
-- **Search** next to Settings or **Ctrl+K** opens the full library. Type words from a title, artist, show, description, filename or playlist. Matches highlight as you type. **↑ / ↓** selects a result, **Enter** plays it or opens the playlist or show, and **Esc** returns to the current page.
+- **Search** next to Settings or **Ctrl+K** opens the full library. Type words from a title, artist, show, description, filename or playlist. Matching words are highlighted as you type. Use **↑ / ↓** to select a result and **Enter** to play it or open the playlist or show. **Esc** returns to the current page. Playing a search result keeps your queue.
 - **Right-click a track or choose …** to like it, add it to a playlist, play it next or play it last. Download and backup options depend on where the audio is available.
-- **Queue** beside the volume control or **Ctrl+5** opens the right panel. Drag tracks to reorder them. Hold near the top or bottom to scroll. You can also use **Move up** and **Move down** from a queue row’s menu. **Clear** keeps the current track.
-- **Space** pauses or resumes playback. Use the ten-second buttons either side of Play or **← / →** to jump, **Ctrl+← / →** to change tracks and **↑ / ↓** to adjust volume. Playback keys leave text entry alone. Press **F1** for all shortcuts.
+- **Queue** beside the volume control or **Ctrl+5** opens the right panel. Drag tracks to reorder them. Hold near the top or bottom to scroll. You can also use **Move up** and **Move down** from a queue row’s menu. **Clear** keeps the current track. Lytt remembers whether you left the queue open.
+- **Space** pauses or resumes playback. Use the ten-second buttons on either side of Play or **← / →** to jump, **Ctrl+← / →** to change tracks and **↑ / ↓** to adjust volume. Playback keys leave text entry alone. Press **F1** for all shortcuts.
 
 | Desktop preview | Light | Dark |
 | --- | --- | --- |
