@@ -3,12 +3,17 @@
 
 mod add;
 mod app;
+mod catalog;
 mod content;
 mod dialogs;
 mod format;
 mod icons;
 mod iroh_peer;
+mod library;
+#[cfg(test)]
+mod library_tests;
 mod logging;
+mod player;
 mod row;
 mod settings;
 mod sidebar;

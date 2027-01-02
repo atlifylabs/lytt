@@ -36,8 +36,10 @@ class MainActivity : ComponentActivity() {
     private var hasPermission by mutableStateOf(false)
     private var hasCameraPermission by mutableStateOf(false)
     private var pendingScanAction: (() -> Unit)? = null
-    private var tracks by mutableStateOf<List<Track>>(emptyList())
+    private var localTracks by mutableStateOf<List<Track>>(emptyList())
+    private val tracks get() = localTracks + SharedAudio.cards.value
     private var playlists by mutableStateOf<List<PlaylistModel>>(emptyList())
+    private var musicStatus by mutableStateOf(StatusFilter.ALL)
     private var musicSort by mutableStateOf(SortOrder.RECENTLY_ADDED)
     private var podcastSort by mutableStateOf(SortOrder.NEWEST)
     private var podcastStatus by mutableStateOf(StatusFilter.ALL)
@@ -88,6 +90,7 @@ class MainActivity : ComponentActivity() {
         stateStore.exportSnapshot()
         mediaLibrary = MediaLibrary(this, stateStore)
         val prefs = getSharedPreferences("kompakt_music", Context.MODE_PRIVATE)
+        musicStatus = StatusFilter.fromName(prefs.getString("music_status", null))
         musicSort = SortOrder.fromName(prefs.getString("music_sort", null))
         podcastSort = SortOrder.fromName(prefs.getString("podcast_sort", SortOrder.NEWEST.name))
         podcastStatus = StatusFilter.fromName(prefs.getString("podcast_status", prefs.getString("status_filter", null)))
@@ -118,6 +121,24 @@ class MainActivity : ComponentActivity() {
                     reloadAll()
                 }
             }
+            val shared by SharedAudio.cards.collectAsState()
+            val revision by SharedAudio.revision.collectAsState()
+            LaunchedEffect(shared) {
+                PlaybackController.refreshTrackMetadata(tracks.associateBy { it.path })
+            }
+            LaunchedEffect(resumed, hasPermission, syncState.connectedCount, localTracks, revision) {
+                if (resumed && hasPermission) {
+                    SharedAudio.check(applicationContext, localTracks, false)
+                    var round = 0
+                    while (true) {
+                        if (round > 0 || SharedAudio.enabled(applicationContext)) {
+                            SharedAudio.check(applicationContext, localTracks, round % 4 == 0)
+                        }
+                        kotlinx.coroutines.delay(15_000L)
+                        round++
+                    }
+                }
+            }
             val isDark = intentDarkOverride ?: appearance.resolveDark(isSystemInDarkTheme())
             SideEffect {
                 @Suppress("DEPRECATION")
@@ -133,9 +154,14 @@ class MainActivity : ComponentActivity() {
                     MusicApp(
                         hasPermission = hasPermission,
                         canWriteFiles = playlistStore.canWrite(),
-                        tracks = tracks,
+                        tracks = localTracks + shared,
                         playlists = playlists,
                         musicSort = musicSort,
+                        musicStatus = musicStatus,
+                        onMusicStatusChange = { next ->
+                            musicStatus = next
+                            prefs.edit().putString("music_status", next.name).apply()
+                        },
                         podcastSort = podcastSort,
                         podcastStatus = podcastStatus,
                         bookSort = bookSort,
@@ -186,7 +212,9 @@ class MainActivity : ComponentActivity() {
                         },
                         onResetMusicSort = {
                             musicSort = SortOrder.RECENTLY_ADDED
-                            prefs.edit().putString("music_sort", SortOrder.RECENTLY_ADDED.name).apply()
+                            musicStatus = StatusFilter.ALL
+                            prefs.edit().putString("music_sort", musicSort.name)
+                                .putString("music_status", musicStatus.name).apply()
                         },
                         onPodcastSortChange = { next ->
                             podcastSort = next
@@ -290,7 +318,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun reloadAll() {
-        tracks = mediaLibrary.loadTracks()
+        localTracks = mediaLibrary.loadTracks()
         playlists = playlistStore.loadPlaylists()
         PlaybackController.refreshTrackMetadata(tracks.associateBy { it.path })
     }

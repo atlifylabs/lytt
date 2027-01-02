@@ -93,18 +93,40 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE episodes ADD COLUMN last_played_at INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE episodes ADD COLUMN observed_at INTEGER NOT NULL DEFAULT 0;
      UPDATE episodes SET resume_ms = playback_pos_secs * 1000;",
+    // 5: Independent desktop playback, pinned downloads and encrypted file catalog.
+    "ALTER TABLE episodes ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE episodes ADD COLUMN liked INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE episodes ADD COLUMN played_ms INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE episodes ADD COLUMN position_ms INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE episodes ADD COLUMN audio_id TEXT;
+     ALTER TABLE episodes ADD COLUMN file_stamp TEXT;
+     CREATE INDEX episode_audio ON episodes(audio_id);
+     CREATE TABLE audio_files (digest TEXT PRIMARY KEY, body BLOB NOT NULL, confirmed INTEGER NOT NULL);",
 ];
 
 const EPISODE_COLUMNS: &str = "e.id, e.feed_id, COALESCE(f.title, e.show), e.guid, e.title, \
      e.description, e.published_at, e.duration_secs, e.media_url, e.media_type, e.page_url, \
      e.size_bytes, e.state, e.local_path, e.error, e.device_path, e.is_new, e.artist, f.kind, \
      e.image_path, e.remove_pending, e.device_stale_path, e.downloaded_at, \
-     e.listened, e.playback_pos_secs";
+     e.listened, e.playback_pos_secs, e.pinned, e.liked, e.played_ms, e.position_ms, \
+     e.observed_at, e.resume_ms, e.audio_id, e.file_stamp, \
+     EXISTS(SELECT 1 FROM audio_files a WHERE a.digest=e.audio_id AND a.confirmed=1)";
 
 const EPISODE_FROM: &str = "FROM episodes e LEFT JOIN feeds f ON f.id = e.feed_id";
 
 fn episode_from_row(row: &Row<'_>) -> rusqlite::Result<Episode> {
     Ok(Episode {
+        library: LibraryState {
+            pinned: row.get(25)?,
+            liked: row.get(26)?,
+            played_ms: row.get(27)?,
+            position_ms: row.get(28)?,
+            phone_update_ms: row.get(29)?,
+            phone_position_ms: row.get(30)?,
+            audio_id: row.get(31)?,
+            file_stamp: row.get(32)?,
+            stored: row.get(33)?,
+        },
         id: row.get(0)?,
         feed_id: row.get(1)?,
         show: row.get(2)?,
@@ -160,7 +182,7 @@ const FEED_SELECT: &str = "SELECT f.id, f.url, f.title, f.description, f.site_ur
      (SELECT COUNT(*) FROM episodes e WHERE e.feed_id = f.id), \
      (SELECT COUNT(*) FROM episodes e WHERE e.feed_id = f.id AND e.is_new = 1), \
      (SELECT COUNT(*) FROM episodes e WHERE e.feed_id = f.id \
-        AND (e.state = 'downloaded' OR e.device_path IS NOT NULL)) \
+        AND (e.local_path IS NOT NULL OR e.device_path IS NOT NULL OR e.audio_id IS NOT NULL)) \
      FROM feeds f";
 
 /// What a refresh learned about a feed. `None` leaves the stored value alone.
@@ -210,7 +232,7 @@ impl Store {
         Ok(())
     }
 
-    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -379,7 +401,7 @@ impl Store {
         tx.execute(
             "UPDATE episodes SET show = (SELECT title FROM feeds WHERE id = ?1), feed_id = NULL, \
              is_new = 0 \
-             WHERE feed_id = ?1 AND (state != 'available' OR device_path IS NOT NULL)",
+             WHERE feed_id = ?1 AND (state != 'available' OR device_path IS NOT NULL OR local_path IS NOT NULL OR audio_id IS NOT NULL)",
             params![id],
         )?;
         let images = {
@@ -455,7 +477,7 @@ impl Store {
                  duration_secs = COALESCE(?6, duration_secs), media_url = ?7, media_type = ?8, \
                  page_url = ?9, size_bytes = COALESCE(?10, size_bytes), \
                  artist = COALESCE(?11, artist) \
-                 WHERE feed_id = ?1 AND guid = ?2 AND state = 'available' AND device_path IS NULL",
+                 WHERE feed_id = ?1 AND guid = ?2 AND state = 'available' AND device_path IS NULL AND local_path IS NULL AND audio_id IS NULL",
             )?;
             let created = now();
             for ep in episodes {
@@ -510,7 +532,7 @@ impl Store {
         {
             let mut find = tx.prepare(
                 "SELECT id, image_path FROM episodes WHERE feed_id = ?1 AND guid = ?2 \
-                 AND state = 'available' AND device_path IS NULL",
+                 AND state = 'available' AND device_path IS NULL AND local_path IS NULL AND audio_id IS NULL",
             )?;
             let mut delete = tx.prepare("DELETE FROM episodes WHERE id = ?1")?;
             for guid in guids {
@@ -572,7 +594,11 @@ impl Store {
         Ok(conn.last_insert_rowid())
     }
 
-    fn query_episodes(&self, tail: &str, args: impl rusqlite::Params) -> Result<Vec<Episode>> {
+    pub(crate) fn query_episodes(
+        &self,
+        tail: &str,
+        args: impl rusqlite::Params,
+    ) -> Result<Vec<Episode>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!("SELECT {EPISODE_COLUMNS} {EPISODE_FROM} {tail}"))?;
         let rows = stmt.query_map(args, episode_from_row)?;
@@ -609,7 +635,7 @@ impl Store {
     /// being downloaded. Work in progress first, then newest first.
     pub fn taken(&self) -> Result<Vec<Episode>> {
         self.query_episodes(
-            "WHERE e.state != 'available' OR e.device_path IS NOT NULL OR e.feed_id IS NULL \
+            "WHERE e.state != 'available' OR e.device_path IS NOT NULL OR (e.feed_id IS NULL AND e.audio_id IS NULL) \
              ORDER BY (e.device_path IS NOT NULL AND e.state = 'available'), \
              COALESCE(e.sent_at, e.downloaded_at, e.created_at) DESC, e.id DESC",
             [],
@@ -619,7 +645,7 @@ impl Store {
     /// Downloaded episodes that have not reached the phone.
     pub fn pending_for_device(&self) -> Result<Vec<Episode>> {
         self.query_episodes(
-            "WHERE e.state = 'downloaded' AND e.device_path IS NULL \
+            "WHERE e.state = 'downloaded' AND e.device_path IS NULL AND e.pinned = 0 \
              ORDER BY e.downloaded_at ASC, e.id ASC",
             [],
         )
@@ -745,7 +771,7 @@ impl Store {
     pub fn set_downloaded(&self, id: EpisodeId, path: &Path, size: u64) -> Result<()> {
         self.conn().execute(
             "UPDATE episodes SET state = 'downloaded', local_path = ?2, size_bytes = ?3, \
-             error = NULL, downloaded_at = ?4, is_new = 0 WHERE id = ?1",
+             error = NULL, downloaded_at = ?4, is_new = 0, file_stamp=NULL,audio_id=NULL WHERE id = ?1",
             params![id, path.to_string_lossy(), size as i64, now()],
         )?;
         Ok(())
@@ -763,7 +789,7 @@ impl Store {
     /// Forget the local copy (the file itself is removed by the caller).
     pub fn clear_local(&self, id: EpisodeId) -> Result<()> {
         self.conn().execute(
-            "UPDATE episodes SET state = 'available', local_path = NULL, error = NULL WHERE id = ?1",
+            "UPDATE episodes SET state = 'available', local_path = NULL, pinned=0, error = NULL WHERE id = ?1",
             params![id],
         )?;
         Ok(())
@@ -945,7 +971,7 @@ impl Store {
     /// the physical file is deleted from the phone).
     pub fn clear_device_path_for_all(&self, path: &str) -> Result<()> {
         self.conn().execute(
-            "UPDATE episodes SET device_path = NULL, remove_pending = 0, sent_at = NULL, \
+            "UPDATE episodes SET device_path = NULL, remove_pending = 0, sent_at = NULL, state = CASE WHEN state='downloaded' THEN 'available' ELSE state END, \
              listened = 0, playback_pos_secs = 0, resume_ms = 0, last_played_at = 0, observed_at = 0 \
              WHERE device_path = ?1",
             params![path],
@@ -1439,6 +1465,25 @@ mod tests {
         assert_eq!(taken[0].title, "Two");
         assert_eq!(taken[0].show, "Show");
         assert_eq!(taken[0].feed_id, None);
+    }
+
+    #[test]
+    fn a_kept_track_survives_an_unsubscribe_after_phone_removal() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let feed = store.insert_feed("https://example.com/show", &meta("Show"))?;
+        store.upsert_episodes(feed, &[ep("a", "First", 1)], false)?;
+        let id = store.episodes_for_feed(feed)?[0].id;
+        let path = Path::new("library/first.mp3");
+        store.set_downloaded(id, path, 42)?;
+        store.set_device_path(id, Some("/sdcard/Music/first.mp3"))?;
+        store.detach_phone(id)?;
+        assert!(store.pending_for_device()?.is_empty());
+        store.delete_untaken(feed, &["a".to_owned()])?;
+        store.remove_feed(feed)?;
+        let track = store.episode(id)?.expect("local track remains");
+        assert!(track.feed_id.is_none() && track.device_path.is_none());
+        assert_eq!(track.local_path.as_deref(), Some(path));
+        Ok(())
     }
 
     #[test]

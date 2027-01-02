@@ -95,13 +95,13 @@ pub fn items(kind: FeedKind, n: usize) -> String {
     }
 }
 
-pub fn feed_meta(feed: &Feed, phone: &str) -> String {
+pub fn feed_meta(feed: &Feed) -> String {
     let mut parts = vec![
         kind_label(feed.kind).to_string(),
         items(feed.kind, feed.episode_count as usize),
     ];
     if feed.downloaded_count > 0 {
-        parts.push(format!("{} on {phone}", feed.downloaded_count));
+        parts.push(format!("{} in library", feed.downloaded_count));
     }
     if let Some(at) = feed.last_refreshed {
         parts.push(format!("checked {}", time_ago(at)));
@@ -117,7 +117,7 @@ pub fn count(n: usize, one: &str, many: &str) -> String {
     }
 }
 
-/// One short line describing the paired Kompakt over Iroh P2P.
+/// One short line describing the paired Phone over Iroh P2P.
 pub fn device_line(status: &DeviceStatus) -> String {
     match status {
         DeviceStatus::Connected(info) => {
@@ -134,15 +134,12 @@ pub fn device_line(status: &DeviceStatus) -> String {
             }
         }
         DeviceStatus::Unauthorized => "Pairing required".to_string(),
-        DeviceStatus::Disconnected | DeviceStatus::NoAdb => "Waiting for Kompakt".to_string(),
+        DeviceStatus::Disconnected | DeviceStatus::NoAdb => "Waiting for phone".to_string(),
     }
 }
 
-pub fn device_name(status: &DeviceStatus) -> String {
-    match status {
-        DeviceStatus::Connected(info) if !info.model.is_empty() => info.model.clone(),
-        _ => "Kompakt".to_string(),
-    }
+pub fn device_name(_status: &DeviceStatus) -> String {
+    "Phone".into()
 }
 
 /// First letter for a placeholder cover.

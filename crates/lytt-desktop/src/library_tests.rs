@@ -1,0 +1,292 @@
+//! End-to-end fixtures use silence generated in memory and disposable profiles.
+use crate::catalog::{backup, from_home};
+use anyhow::Result;
+use atlify_heim::{
+    App, Home, Join,
+    files::{PART_BYTES, RangeReader},
+};
+use lytt_core::store::Store;
+use rodio::{Decoder, Source};
+use std::{
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    net::UdpSocket,
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::Arc,
+    time::Duration,
+};
+
+fn silence() -> Vec<u8> {
+    let n = 44100 * 2 * 18u32;
+    let mut body = b"RIFF".to_vec();
+    body.extend((n + 36).to_le_bytes());
+    body.extend(b"WAVEfmt ");
+    body.extend(16u32.to_le_bytes());
+    body.extend([1, 0, 1, 0]);
+    body.extend(44100u32.to_le_bytes());
+    body.extend(88200u32.to_le_bytes());
+    body.extend([2, 0, 16, 0]);
+    body.extend(b"data");
+    body.extend(n.to_le_bytes());
+    body.resize(n as usize + 44, 0);
+    body
+}
+
+#[test]
+fn seek_and_decode_a_range_without_a_sound_card() -> Result<()> {
+    let wav = silence();
+    let len = wav.len() as u64;
+    let reader = RangeReader::new(len, move |i| {
+        let start = i * PART_BYTES;
+        Ok(wav[start..wav.len().min(start + PART_BYTES)].to_vec())
+    })?;
+    let mut decoder = Decoder::builder()
+        .with_data(BufReader::new(reader))
+        .with_byte_len(len)
+        .build()?;
+    assert_eq!(decoder.sample_rate(), 44100);
+    assert_eq!(decoder.channels(), 1);
+    assert_eq!(decoder.total_duration().unwrap().as_secs(), 18);
+    assert_eq!(decoder.next(), Some(0.0));
+    decoder
+        .try_seek(Duration::from_secs(15))
+        .expect("seek in silent WAV fixture");
+    assert_eq!(decoder.next(), Some(0.0));
+    decoder
+        .try_seek(Duration::from_secs(1))
+        .expect("seek in silent WAV fixture");
+    assert_eq!(decoder.next(), Some(0.0));
+    Ok(())
+}
+
+#[test]
+fn backup_is_not_visible_while_awaiting_acknowledgement() -> Result<()> {
+    use lytt_core::library::{TrackInfo, file_stamp};
+    let dir = tempfile::tempdir()?;
+    let wav = silence();
+    let original = dir.path().join("Test.wav");
+    std::fs::write(&original, &wav)?;
+    let path = dir.path().join("db");
+    let db = Store::open(&path)?;
+    let id = db.import_track(&dir.path().join("copy"), &original)?;
+    let row = db.episode(id)?.unwrap();
+    let stamp = file_stamp(row.local_path.as_deref().unwrap())?;
+    let digest = blake3::hash(&wav).to_hex();
+    let info = TrackInfo {
+        title: "Test",
+        artist: "",
+        secs: Some(18),
+        size: wav.len() as u64,
+        digest: digest.as_str(),
+    };
+    db.remember_backup(&info, b"pending", Some((&row, &stamp)))?;
+    assert!(!db.episode(id)?.unwrap().library.stored);
+    assert!(db.manifest(id)?.is_none());
+    drop(db);
+    let db = Store::open(&path)?;
+    assert_eq!(db.pending_audio()?.len(), 1);
+    db.confirm_audio(info.digest)?;
+    assert_eq!(db.manifest(id)?.unwrap(), b"pending");
+    assert!(db.pending_audio()?.is_empty());
+    assert!(db.episode(id)?.unwrap().library.stored);
+    Ok(())
+}
+
+struct Daemon(Child);
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn command(path: &Path) -> Command {
+    let mut cmd = Command::new(std::env::var_os("HEIM_TEST_BIN").expect("set HEIM_TEST_BIN"));
+    cmd.env("HEIM_DATA_DIR", path)
+        .env_remove("HEIM_SCOPED")
+        .env_remove("HEIM_BIND")
+        .env_remove("HEIM_LOCAL_ONLY")
+        .env_remove("HEIM_QUOTA_MB");
+    cmd
+}
+
+#[test]
+#[ignore = "requires a scoped HEIM_TEST_BIN with file grants"]
+fn import_backup_stream_keep_and_reopen_offline() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let node = root.join("node");
+    let addr = UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    let mut server = Daemon(
+        command(&node)
+            .args([
+                "start",
+                "--local-only",
+                "--bind",
+                &addr.to_string(),
+                "--scoped",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let mut line = String::new();
+    BufReader::new(server.0.stdout.as_mut().unwrap()).read_line(&mut line)?;
+    assert!(line.contains("online"));
+    let result = command(&node)
+        .args(["setup", "--address", &addr.to_string()])
+        .output()?;
+    assert!(result.status.success());
+    let setup = String::from_utf8(result.stdout)?;
+    let id = setup.split('/').nth(1).unwrap().parse()?;
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?,
+    );
+    let owner = Home::new(&root.join("owner"), App::Heim);
+    let source = Home::new(&root.join("a/audio"), App::LyttMedia);
+    let dest = Home::new(&root.join("b/audio"), App::LyttMedia);
+    rt.block_on(owner.manager_action("approve", setup.trim().into()))?;
+    for client in [&source, &dest] {
+        let mut request = Join::new(id, addr)?;
+        request.add(client.clone(), false)?;
+        rt.block_on(owner.approve_install(&request.qr()?, None))?;
+        assert!(rt.block_on(request.poll())?);
+        assert!(!client.enabled());
+        client.set_enabled(true)?;
+    }
+    let a = Store::open_in_memory()?;
+    let wav = silence();
+    let original = root.join("Quiet.wav");
+    std::fs::write(&original, &wav)?;
+    let track = a.import_track(&root.join("music"), &original)?;
+    assert_eq!(a.import_track(&root.join("music"), &original)?, track);
+    assert!(!a.episode(track)?.unwrap().library.stored);
+    assert_eq!(rt.block_on(backup(&source, &a, || {}))?.sent, 1);
+    assert!(a.episode(track)?.unwrap().library.stored);
+    assert_eq!(rt.block_on(backup(&source, &a, || {}))?.sent, 0);
+    drop(a);
+    let mobile_dir = root.join("mobile");
+    let media_dir = root.join("storage");
+    let phone = lytt_sync::LyttSyncNode::open(
+        &mobile_dir,
+        Some(media_dir.clone()),
+        "Phone",
+        Arc::new(lytt_sync::NoopStorageCallback),
+    )?;
+    let app = lytt_sync::mobile::Library::new(&mobile_dir);
+    let req: serde_json::Value =
+        serde_json::from_str(&app.home.prepare_client(&owner.phone_locator()?)?)?;
+    let receipt =
+        rt.block_on(owner.manager_action("approve-lytt", req["request"].as_str().unwrap().into()))?;
+    rt.block_on(app.home.finish_client(&receipt))?;
+    app.home.set_enabled(true)?;
+    let tracks: serde_json::Value =
+        serde_json::from_str(&app.update(&phone, &rt, vec![], true)?)?;
+    let entry = &tracks["tracks"][0];
+    assert_eq!(entry["home"], true);
+    let key = entry["track"]["id"].as_str().unwrap();
+    let saved = Path::new(entry["path"].as_str().unwrap());
+    let mut audio = app.open(&phone, rt.clone(), key)?;
+    assert_eq!(audio.read_at(0, 4)?, b"RIFF");
+    assert_eq!(audio.read_at(1_350_000, 20)?, [0; 20]);
+    assert!(!saved.exists());
+    app.save(&phone, rt.clone(), key)?;
+    assert_eq!(std::fs::read(saved)?, wav);
+    let db = root.join("second.db");
+    let b = Store::open(&db)?;
+    assert_eq!(rt.block_on(backup(&dest, &b, || {}))?.received, 1);
+    let e = b.library()?.pop().unwrap();
+    assert!(e.local_path.is_none() && e.library.stored);
+    let raw = b.manifest(e.id)?.unwrap();
+    let mut record = lytt_sync::library::Backup::parse(&raw)?;
+    let legacy = postcard::to_stdvec(&(
+        1_u8,
+        &record.title,
+        &record.artist,
+        &record.ext,
+        record.secs,
+        &record.file,
+    ))?;
+    assert_eq!(
+        lytt_sync::library::Backup::parse(&legacy)?.listing(),
+        record.listing()
+    );
+    record.category = 2;
+    assert_eq!(
+        lytt_sync::library::Backup::parse(&record.encode()?)?
+            .listing()
+            .category,
+        2
+    );
+    assert!(lytt_sync::library::Backup::parse(&[3]).is_err());
+    let mut remote = from_home(&dest, rt.clone(), &raw)?;
+    assert_eq!(remote.input.seek(SeekFrom::End(-8))?, wav.len() as u64 - 8);
+    let mut end = [1; 8];
+    remote.input.read_exact(&mut end)?;
+    assert_eq!(end, [0; 8]);
+    // The byte-range probe left the cursor at EOF. The decoder opens at byte zero.
+    remote.input.rewind()?;
+    assert!(b.episode(e.id)?.unwrap().local_path.is_none());
+    let mut decoder = Decoder::builder()
+        .with_data(BufReader::new(remote.input))
+        .with_byte_len(remote.size)
+        .build()?;
+    decoder
+        .try_seek(Duration::from_secs(14))
+        .expect("seek in silent WAV fixture");
+    assert_eq!(decoder.next(), Some(0.0));
+    drop(decoder);
+    from_home(&dest, rt.clone(), &raw)?.keep(&root.join("offline"), &b, &e)?;
+    b.set_liked(e.id, true)?;
+    b.save_position(e.id, 3500, 7000)?;
+    b.save_position(e.id, 0, 6999)?;
+    // A phone recording also appears on a second computer without an
+    // intervening desktop download, even with direct pairing turned off.
+    let path = media_dir.join("Music/Recording.wav");
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let mut copy = wav.clone();
+    *copy.last_mut().unwrap() = 1;
+    std::fs::write(&path, &copy)?;
+    let upload = lytt_sync::library::Local {
+        path,
+        title: "Recording".into(),
+        artist: "Phone".into(),
+        secs: Some(18),
+        category: 0,
+        relative: None,
+    };
+    app.update(&phone, &rt, vec![upload], true)?;
+    rt.block_on(backup(&dest, &b, || {}))?;
+    let row = b
+        .library()?
+        .into_iter()
+        .find(|e| e.title == "Recording")
+        .unwrap();
+    assert!(row.local_path.is_none() && row.library.stored);
+    let mut recording = from_home(&dest, rt.clone(), &b.manifest(row.id)?.unwrap())?;
+    recording.input.seek(SeekFrom::End(-1))?;
+    let mut value = [0];
+    recording.input.read_exact(&mut value)?;
+    assert_eq!(value, [1]);
+    drop(b);
+    drop(server);
+    assert_eq!(app.open(&phone, rt.clone(), key)?.read_at(0, 4)?, b"RIFF");
+    let b = Store::open(&db)?;
+    let e = b
+        .library()?
+        .into_iter()
+        .find(|t| t.title == "Quiet")
+        .unwrap();
+    assert!(e.library.pinned && e.library.liked);
+    assert_eq!(e.resume_ms(), 3500);
+    let local = e.local_path.as_ref().unwrap();
+    assert_eq!(std::fs::read(local)?, wav);
+    let mut offline = Decoder::try_from(std::fs::File::open(local)?)?;
+    offline
+        .try_seek(Duration::from_millis(e.resume_ms()))
+        .expect("seek in silent WAV fixture");
+    assert_eq!(offline.next(), Some(0.0));
+    assert_eq!(std::fs::read(original)?, wav);
+    Ok(())
+}

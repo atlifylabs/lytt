@@ -9,5 +9,6 @@ class HomeAccess : HomeAccessActivity() {
         com.atlify.core.AtlifyAppearancePrefs.load(this).resolveDark(systemDark)
 
     override fun phone(action: String, input: String): String =
-        phoneHome(File(filesDir, "lytt-sync").absolutePath, action, input)
+        phoneHome(File(filesDir, "lytt-sync").absolutePath,
+            if (intent.getBooleanExtra("audio", false)) "audio-$action" else action, input)
 }

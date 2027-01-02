@@ -1,6 +1,6 @@
 # <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/atlifylabs/standards/main/assets/logos/lytt-dark.svg"><img src="https://raw.githubusercontent.com/atlifylabs/standards/main/assets/logos/lytt-light.svg" width="40" height="40" align="center" alt=""></picture> Lytt (Listen)
 
-> An offline-first music and podcast player. Sync your queue and playlists, then pick up on your phone where you paused on desktop.
+> An offline-first music and podcast player. Browse your library on your phone or computer, stream from a paired device and choose what to download for offline listening.
 
 [atlify.com/lytt](https://atlify.com/lytt) · [Releases](https://github.com/atlifylabs/lytt/releases/latest) · [Relay Status](https://atlify.com/status) · `Apache-2.0`
 
@@ -14,17 +14,55 @@ For Linux x86_64 and Apple Silicon. [Review the installer](https://www.atlify.co
 curl -fsSL https://www.atlify.com/lytt.sh | bash
 ```
 
+## Shared library preview
+
+The installer above gets the published release. The screenshots and instructions below use matching development builds of Lytt for desktop and Android.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/library-dark.png">
+  <img src="docs/library-light.png" alt="Seven tracks in Lytt on desktop. A recording is available from the phone, and A quiet morning is on both devices.">
+</picture>
+
+[Desktop light](docs/library-light.png) · [Desktop dark](docs/library-dark.png) · [Phone light](docs/phone-light.png) · [Phone dark](docs/phone-dark.png) · [Long press in light mode](docs/actions-light.png) · [Long press in dark mode](docs/actions-dark.png) · [Offline file model](https://github.com/atlifylabs/standards/blob/e3ac42dc1759c2d66cb4f6f025f11a53ed157707/rfcs/RFC-0005-offline-files.md)
+
+### One library, separate downloads
+
+1. **Add something you own.** On your computer choose **Library → Import files**. Lytt copies the audio and leaves the originals untouched. On Android, open Lytt and allow access to audio. Files in Music, Podcasts and Audiobooks can join the shared library. Either player works on its own.
+2. **Pair once.** On desktop open **Connected devices & apps → Pair phone**. On the phone open **Settings → Computer → Scan desktop QR**. Keep both players open for the first refresh. Each can browse what the other has, including tracks it hasn’t downloaded. Pair only with a device you trust.
+3. **Play or download.** Play streams a remote track on demand. On your phone, long-press the track or open **Now Playing** and choose **Download for offline** below the controls. On desktop choose the down arrow. A verified download stays on that device until you choose **Remove download**. Original phone files are separate. Closing a player can make its tracks unavailable until it reconnects.
+4. **Discover on desktop.** Follow RSS feeds or use yt-dlp for audio you have permission to download. An item joins the library after download. Choose **Offline** in the phone’s filter menu or the desktop library. Desktop also has **Liked** and **Recent**. Playlists, the queue, likes and desktop player state stay local in this preview. Automatic phone transfers and playlist file exports are off.
+
+| What you see | What plays |
+| --- | --- |
+| On this device or Downloaded | The local file, even without a network. |
+| Here + phone or Here + Heim | The local file. Another copy is known. |
+| From phone or From computer | The paired player over Iroh. Both players need compatible builds. |
+| From Heim | An approved backup, even if the original device is asleep. |
+| Phone offline, Computer offline or Heim offline | The entry stays visible. Reconnect a source to play it. |
+
+A seek requests the relevant part of the file. The player caches up to two 512 KiB parts plus decoder buffers. Streaming doesn’t turn on automatic downloads. The catalog uses audio content to recognize the same file on two devices.
+
 ## Heim (Home) preview
 
-The phone publishes listened status, playback position, last playback time and explicit resets. Another player can resume the same relative path under Music, Podcasts or Audiobooks. The desktop reads checkpoints for its library. Audio, file paths, artwork, queues and playlists stay outside the Heim records. Moving a file to a different relative path changes its identity.
+### Lytt audio
 
-Heim is optional and starts off. Use matching development builds and a test profile for the [Atlify Home preview](https://github.com/atlifylabs/heim/tree/feat/atlify-home#atlify-home-preview). The public release installer above doesn’t include this flow.
+[Heim](https://github.com/atlifylabs/heim/tree/5bded9aa0fb352b098383c85baee8fd59f188466/clients) is optional. For a phone, open **Settings → Heim → Connect audio** in Lytt, review the request in Heim, then choose **Enable audio**. On desktop select **Lytt audio** when connecting the computer, approve on Android, then enable audio sync in Lytt. Progress and audio have separate permissions.
 
-Set up your home in [Heim on Android](https://github.com/atlifylabs/heim/blob/feat/atlify-home/clients/README.md). On this phone, open **Settings → Heim → Connect to Heim** in Lytt and approve its request in Heim. On Windows, open **Heim → Connect apps** and select Lytt. Check the permissions and verification code in **Heim → Add computer** on Android. You can also request just this app from its Windows settings. Either side can join first.
+The audio grant covers Lytt’s local library, including imports, downloads, embedded tags and artwork. On Android it includes Music, Podcasts and Audiobooks. While the app is open, each sync pass backs up at most eight new or changed tracks. You can request a check in settings. Other approved players receive metadata separately and can stream a backed-up track or download it for offline listening.
+
+Files are limited to 8 GiB each. Old versions and interrupted uploads count against the home’s quota. Removing a local copy leaves Heim’s copy in place. The preview has no storage reclamation. Keep independent backups.
+
+### Listening progress
+
+The phone publishes listened status, playback position, last playback time and explicit resets. Another player can resume the same relative path under Music, Podcasts or Audiobooks. The desktop reads checkpoints for its library. These progress records exclude audio, file paths, artwork, queues and playlists. Moving a file to a different relative path changes its identity.
+
+Heim is optional and starts off. Use matching development builds and a test profile for the [Atlify Home preview](https://github.com/atlifylabs/heim/tree/5bded9aa0fb352b098383c85baee8fd59f188466#atlify-home-preview). The public release installer above doesn’t include this flow.
+
+Set up your home in [Heim on Android](https://github.com/atlifylabs/heim/blob/5bded9aa0fb352b098383c85baee8fd59f188466/clients/README.md). On this phone, open **Settings → Heim → Connect to Heim** in Lytt and approve its request in Heim. On Windows, open **Heim → Connect apps** and select Lytt. Check the permissions and verification code in **Heim → Add computer** on Android. You can also request just this app from its Windows settings. Either side can join first.
 
 Enable sync separately on each side. Manage access and save a recovery kit in Heim on Android. Windows Heim can check storage and revoke other approvals. Both managers can close between changes. Keep separate backups.
 
-Lytt checks when it opens and shortly after playback changes. Desktop Sync can stay off. If the phone is offline or the app stops before uploading, the next check can still publish the saved position. The desktop needs the same relative track path in its own library. Use **Sync now** before leaving the network if necessary.
+Lytt checks when it opens and shortly after playback changes. The direct connection to the computer can stay off. If the phone is offline or the app stops before uploading, the next check can still publish the saved position. The desktop needs the same relative track path in its own library. Use **Sync now** before leaving the network if necessary.
 
 ### Older v1 nodes
 
@@ -39,17 +77,17 @@ atlify-heim invite --app lytt --address "$HEIM_ADDRESS" --out lytt.heim < ticket
 
 Treat the file as a key. Transfer it privately and remove it after import. Keep copies of membership off the server. This preview has no automatic key rotation or history pruning.
 
-Run the two-client test with `HEIM_TEST_BIN="$(command -v heim)" cargo test --locked -p lytt-sync --lib paired_apps_resume_through_home -- --ignored`. It uses a temporary local home.
+Run the two-client test with `HEIM_TEST_BIN="$(command -v heim)" mbx test --locked -p lytt-sync --lib paired_apps_resume_through_home -- --ignored`. It uses a temporary local home.
 
 ## Architecture
 
 | Component | Stack | Responsibility |
 |---|---|---|
 | `crates/lytt-proto` | Rust + Postcard | `/atlify/lytt/sync/1` wire protocol (tracks, playlists, Up-Next queue, playback handoff, BLAKE3 blob refs) |
-| `crates/lytt-store` | Rust + `atlify-sync` + SQLite | Local catalog, synced playlists, Up-Next queue, and LWW cross-device playback handoff |
-| `crates/lytt-sync` | Rust + `atlify-net` + `atlify-identity` | Peer-to-peer catalog diff, `atlify1_` QR pairing, and encrypted QUIC sync |
-| `crates/lytt-desktop` | Rust + `gpui-kit` + `atlify-updater` | Native GPUI desktop listening player with transport bar and synced queue drawer |
-| `apps/android` | Kotlin 2.2 + Compose + `com.atlify:eink-ui` | Standalone E-Ink and Android audio player (`com.atlify.lytt`) |
+| `crates/lytt-store` | Rust + `atlify-sync` + SQLite | Local catalog, playlists, Up-Next queue and playback state |
+| `crates/lytt-sync` | Rust + `atlify-net` + `atlify-identity` | Paged paired catalogs, range reads, Android offline storage, `atlify1_` QR pairing, and encrypted QUIC sync |
+| `crates/lytt-desktop` | Rust + `gpui-kit` + `atlify-updater` | Native GPUI library, Rodio player, local queue, playlists, discovery, Iroh range reads and independently approved audio backup |
+| `apps/android` | Kotlin 2.2 + Compose + `com.atlify:eink-ui` | Standalone player with streaming and independent offline downloads (`com.atlify.lytt`) |
 
 ## Direct-only sync
 
@@ -59,6 +97,8 @@ relay hints from pairing tickets. This setting applies to device sync. Feed refr
 media downloads and update checks have their own network requests.
 
 ## Quickstart
+
+Linux desktop builds need the GPUI development libraries, including XKB for X11 and ALSA for playback (`libxkbcommon-x11-dev` and `libasound2-dev` on Ubuntu). Both X11 and Wayland are supported.
 
 For Android, check out [atlifylabs/android](https://github.com/atlifylabs/android) alongside `lytt` locally and in CI. Use JDK 17, Android platform 35, build tools 34.0.0 and `boltffi_cli` 0.32.1.
 
@@ -77,13 +117,13 @@ mbx run -p lytt-desktop
 
 ## Testing with an isolated library
 
-Set `LYTT_DATA_DIR` to a temporary directory to keep experiments separate from your library. This disables automatic ADB discovery for the temporary profile. Set `LYTT_ADB` to a specific executable or `LYTT_REAL_PHONE=1` to enable discovery for that profile. Existing `FERRY_*` settings remain supported for older profiles. An invalid explicit ADB path leaves device transfer disabled.
+Set `LYTT_DATA_DIR` to a temporary directory to keep experiments separate from your library. This disables automatic ADB discovery for the temporary profile. Set `LYTT_ADB` to a specific executable or `LYTT_REAL_PHONE=1` to enable discovery for that profile. Existing `FERRY_*` settings remain supported for older profiles. An invalid explicit ADB path disables USB discovery.
 
 ## Technical Notes
 
-- **Cross-device continuity:** Pause a track or podcast at your desk and resume at the exact timestamp on your Android phone.
+- **Resume** uses a newer phone checkpoint if available. Desktop progress stays on this computer.
 - **Device builds** require the Android Rust targets and NDK 27.1.12297006. Run `boltffi pack android --release` from `crates/lytt-ffi` to include native libraries before assembling an APK.
-- **Sync scope** covers paired Lytt peers. [Heim](https://github.com/atlifylabs/heim) uses a separate replica protocol and cannot currently serve the Lytt queue or audio library.
+- **Audio round trip** runs against a temporary scoped daemon with `HEIM_TEST_BIN="$(command -v heim)" mbx test --locked -p lytt-desktop import_backup_stream_keep_and_reopen_offline -- --ignored`.
 - **Downloads** are on GitHub Releases with `SHA256SUMS.txt`. Version 0.1.0 has no signed self-update manifest. Install the first signed build manually. In later desktop builds, choose **Settings → About → Check for updates**. Lytt verifies both the manifest and the installer using [its public key](release/minisign.pub) and checks the version before installation. Checks run on request. Debug builds and builds without `self-update` link to the releases page.
 - **Local SDK linking:** Run `../standards/scripts/link-local.sh on` to develop against a sibling `../sdk` checkout (`off` before committing).
 

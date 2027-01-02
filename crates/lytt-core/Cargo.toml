@@ -8,6 +8,8 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+blake3.workspace = true
+tempfile.workspace = true
 async-channel.workspace = true
 chrono.workspace = true
 dirs = "6"

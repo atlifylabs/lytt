@@ -156,6 +156,8 @@ class PlaybackService : Service() {
     private lateinit var audioManager: AudioManager
     private lateinit var mediaSession: MediaSessionCompat
     private var mediaPlayer: MediaPlayer? = null
+    private var preparing: MediaPlayer? = null
+    private var source: SharedAudio.Source? = null
     private var focusRequest: AudioFocusRequest? = null
     private val handler = Handler(Looper.getMainLooper())
     private var noisyRegistered = false
@@ -201,7 +203,7 @@ class PlaybackService : Service() {
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         createChannel()
 
-        mediaSession = MediaSessionCompat(this, "KompaktMusic").apply {
+        mediaSession = MediaSessionCompat(this, "Lytt").apply {
             setCallback(object : MediaSessionCompat.Callback() {
                 override fun onPlay() { resumePlayback() }
                 override fun onPause() { pausePlayback() }
@@ -407,6 +409,11 @@ class PlaybackService : Service() {
     }
 
     fun togglePlayPause() {
+        if (preparing != null) {
+            releasePlayer()
+            PlaybackController.updateState { it.copy(isPlaying = false) }
+            return
+        }
         val mp = mediaPlayer
         if (mp != null && mp.isPlaying) pausePlayback() else resumePlayback()
     }
@@ -557,45 +564,59 @@ class PlaybackService : Service() {
         if (!requestAudioFocus()) return
 
         val savedPos = if (resumeSaved && track.supportsResume) stateStore.getState(track.path).positionMs else 0L
-        try {
-            val mp = MediaPlayer().apply {
-                setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                setDataSource(track.path)
-                prepare()
-                val dur = duration.toLong().coerceAtLeast(0L)
-                val startPos = if (savedPos in 1000L until (dur - 3000L).coerceAtLeast(1000L)) {
-                    savedPos
-                } else {
-                    0L
-                }
-                if (startPos > 0L) seekTo(startPos.toInt())
-                setOnCompletionListener { onTrackCompleted() }
-                start()
-            }
-            mediaPlayer = mp
-            applySpeed(PlaybackController.state.value.speed)
-            registerNoisy()
-            PlaybackController.updateState {
-                it.copy(
-                    isPlaying = true,
-                    positionMs = mp.currentPosition.toLong(),
-                    durationMs = mp.duration.toLong().coerceAtLeast(track.durationMs),
-                )
-            }
-            startPositionSaver()
-            updateSessionMetadata(track, mp.duration.toLong())
+        val mp = MediaPlayer()
+        preparing = mp
+        PlaybackController.updateState { it.copy(isPlaying = false, positionMs = savedPos, durationMs = track.durationMs) }
+
+        fun failed() {
+            if (mp !== preparing && mp !== mediaPlayer) return
+            releasePlayer()
+            stopPositionSaver()
+            unregisterNoisy()
+            abandonAudioFocus()
+            PlaybackController.updateState { it.copy(isPlaying = false) }
+            SharedAudio.notify(applicationContext, if (track.copyInfo != null)
+                "Audio unavailable. Reconnect your computer or Heim and try again." else "Couldn’t play this file.")
             updateSessionState()
             updateNotification()
-        } catch (_: Exception) {
-            releasePlayer()
-            PlaybackController.updateState { it.copy(isPlaying = false) }
         }
+
+        try {
+            mp.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
+            mp.setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build())
+            val copy = track.copyInfo
+            if (copy != null && !java.io.File(track.path).isFile) {
+                val stream = SharedAudio.Source(applicationContext, copy)
+                source = stream
+                mp.setDataSource(stream)
+            } else mp.setDataSource(track.path)
+            mp.setOnErrorListener { _, _, _ -> failed(); true }
+            mp.setOnCompletionListener { if (it === mediaPlayer) onTrackCompleted() }
+            mp.setOnPreparedListener {
+                if (it !== preparing) return@setOnPreparedListener
+                preparing = null
+                mediaPlayer = mp
+                try {
+                    val duration = mp.duration.toLong().coerceAtLeast(0L)
+                    val start = savedPos.takeIf { pos -> pos in 1000L until (duration - 3000L) } ?: 0L
+                    if (start > 0L) mp.seekTo(start.toInt())
+                    mp.start()
+                    applySpeed(PlaybackController.state.value.speed)
+                    registerNoisy()
+                    PlaybackController.updateState { st ->
+                        st.copy(isPlaying = true, positionMs = start, durationMs = duration.coerceAtLeast(track.durationMs))
+                    }
+                    startPositionSaver()
+                    updateSessionMetadata(track, duration)
+                    updateSessionState()
+                    updateNotification()
+                } catch (_: Exception) { failed() }
+            }
+            mp.prepareAsync()
+        } catch (_: Exception) { failed() }
     }
 
     private fun onTrackCompleted() {
@@ -642,6 +663,7 @@ class PlaybackService : Service() {
     }
 
     private fun pausePlayback() {
+        if (preparing != null) releasePlayer()
         val mp = mediaPlayer ?: return
         if (mp.isPlaying) {
             mp.pause()
@@ -744,6 +766,11 @@ class PlaybackService : Service() {
     }
 
     private fun releasePlayer() {
+        val loading = preparing
+        preparing = null
+        loading?.let { it.setOnPreparedListener(null); it.setOnErrorListener(null); it.release() }
+        source?.close()
+        source = null
         mediaPlayer?.let { mp ->
             try {
                 if (mp.isPlaying) mp.stop()

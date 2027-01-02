@@ -31,6 +31,7 @@ data class Track(
     val publishedYearOnly: Boolean = false,
     val positionMs: Long = 0L,
     val isListened: Boolean = false,
+    val copyInfo: AudioCopy? = null,
 ) {
     val isMusic: Boolean
         get() = !isPodcast && !isAudiobook
@@ -112,7 +113,8 @@ enum class CategoryFilter(val label: String) {
 enum class StatusFilter(val label: String) {
     ALL("All"),
     UNLISTENED("Unlistened"),
-    IN_PROGRESS("In progress");
+    IN_PROGRESS("In progress"),
+    OFFLINE("Offline");
 
     companion object {
         fun fromName(name: String?): StatusFilter =
@@ -531,6 +533,7 @@ object LibraryLogic {
             StatusFilter.ALL -> true
             StatusFilter.UNLISTENED -> !track.isListened
             StatusFilter.IN_PROGRESS -> track.inProgress
+            StatusFilter.OFFLINE -> track.copyInfo?.downloaded != false
         }
         catOk && statusOk
     }
@@ -906,6 +909,8 @@ class MediaLibrary(
     }
 
     fun deleteTrack(track: Track, playlistStore: PlaylistStore): Boolean {
+        // Private offline copies have a dedicated removal action.
+        if (track.copyInfo != null) return false
         val file = File(track.path)
         val deletedFile = !file.exists() || file.delete()
         val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, track.id)

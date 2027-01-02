@@ -128,6 +128,36 @@ pub enum WireRequest {
     DeleteFile { rel_path: String },
     /// Read a file from internal storage (for streaming/fetching tracks back to desktop).
     GetFile { rel_path: String },
+    /// One aligned window of an immutable audio file. Append-only wire ABI.
+    AudioPart {
+        rel_path: String,
+        index: u32,
+        version: Option<AudioVersion>,
+    },
+    /// Request a bounded page of playable tracks. Never expose desktop paths.
+    Catalog {
+        offset: u32,
+        revision: Option<[u8; 32]>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listing {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub ext: String,
+    pub secs: Option<u32>,
+    pub size: u64,
+    pub category: u8,
+    /// A phone can include its existing public audio path for progress matching.
+    pub relative: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioVersion {
+    pub size: u64,
+    pub modified_ns: u64,
 }
 
 /// Bidirectional stream RPC response over `/atlify/lytt/sync/1`.
@@ -155,6 +185,17 @@ pub enum WireResponse {
     },
     Ok,
     Error(String),
+    AudioPart {
+        version: AudioVersion,
+        bytes: Vec<u8>,
+    },
+    Catalog {
+        revision: [u8; 32],
+        tracks: Vec<Listing>,
+        more: bool,
+    },
+    /// Page zero already matches the requester's last complete snapshot.
+    CatalogUnchanged,
 }
 
 pub fn encode(msg: &SyncMessage) -> Result<Vec<u8>, ProtoError> {

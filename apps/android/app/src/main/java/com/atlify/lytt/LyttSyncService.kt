@@ -11,7 +11,6 @@ import android.media.MediaScannerConnection
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.wifi.WifiManager
-import android.os.Build
 import android.os.Environment
 import android.os.IBinder
 import android.os.StatFs
@@ -89,10 +88,11 @@ class LyttSyncService : Service() {
         node = null
         scope.cancel()
         if (n != null) {
+            SharedAudio.detach(n)
             Thread({
                 runCatching {
                     n.stopSync()
-                    n.close()
+                    SharedAudio.retire(n)
                 }
             }, "lytt-iroh-stop").start()
         }
@@ -154,7 +154,7 @@ class LyttSyncService : Service() {
             runCatching {
                 val dataDir = File(filesDir, "lytt-sync").apply { mkdirs() }.absolutePath
                 val storageRoot = Environment.getExternalStorageDirectory().absolutePath
-                val model = Build.MODEL?.ifBlank { "Mudita Kompakt" } ?: "Mudita Kompakt"
+                val model = "Phone"
                 val directOnly = isDirectOnly(this@LyttSyncService)
 
                 val callback = object : FfiPhoneCallback {
@@ -184,6 +184,7 @@ class LyttSyncService : Service() {
                 val opened = LyttNode(dataDir, storageRoot, model, callback)
                 node = opened
                 opened.startSyncWithMode(directOnly)
+                if (node === opened) SharedAudio.attach(opened)
                 refreshSnapshot()
             }.onFailure { err ->
                 Log.e(TAG, "Failed to start Iroh node", err)

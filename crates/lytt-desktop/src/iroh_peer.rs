@@ -45,7 +45,7 @@ impl PeerTransport for IrohPeerBridge {
         if st.connected_peers == 0 {
             return DeviceStatus::Disconnected;
         }
-        let id = st.active_peer_id.unwrap_or_else(|| "kompakt".to_string());
+        let id = st.active_peer_id.unwrap_or_else(|| "phone".to_string());
         let prefix = if st.direct_peers > 0 {
             "iroh:direct:"
         } else {
@@ -53,7 +53,7 @@ impl PeerTransport for IrohPeerBridge {
         };
         DeviceStatus::Connected(DeviceInfo {
             serial: format!("{prefix}{id}"),
-            model: st.active_peer_name.unwrap_or_else(|| "Kompakt".to_string()),
+            model: st.active_peer_name.unwrap_or_else(|| "Phone".to_string()),
             free_bytes: st.free_bytes,
             total_bytes: st.total_bytes,
         })

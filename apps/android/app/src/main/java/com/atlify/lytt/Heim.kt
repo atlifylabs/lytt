@@ -38,13 +38,35 @@ internal fun HeimScreen(onBack: () -> Unit) {
             action("load")
         }
     }
+    val audioStatus by SharedAudio.status.collectAsState()
+    val revision by SharedAudio.revision.collectAsState()
+    val audioEnabled = remember(revision) { SharedAudio.enabled(context) }
+    val audioAccess = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        SharedAudio.refresh()
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) action("import", uri)
     }
     LaunchedEffect(Unit) { action("load") }
     com.atlify.eink.ui.EinkScreen(title = "Heim", onBack = onBack) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-            TextMMD("Lytt syncs directly. Heim saves your place so your computer can catch up after this phone goes offline. Audio stays on your devices.", modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.bodyLarge)
+            TextMMD("Audio", modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.titleLarge)
+            TextMMD("Back up music, podcasts and audiobooks from this phone. Play from Heim when your computer is off. Download only what you want to keep here.", modifier = Modifier.padding(horizontal = 16.dp))
+            if (File(SharedAudio.root(context), "membership.json").isFile) {
+                SettingsNavRow(title = if (audioEnabled) "Pause audio" else "Enable audio",
+                    detail = if (audioEnabled) audioStatus.ifBlank { "Checking Heim…" } else "Includes embedded artwork and tags",
+                    onClick = { SharedAudio.enable(context, !audioEnabled) })
+                if (audioEnabled) SettingsNavRow(title = "Sync audio now", onClick = { SharedAudio.refresh() })
+            } else if (HomeAccessActivity.hasPeer(context)) {
+                SettingsNavRow(title = "Connect audio", detail = "Review file access in Heim", onClick = {
+                    audioAccess.launch(android.content.Intent(context, HomeAccess::class.java).setAction("link").putExtra("audio", true))
+                })
+            } else {
+                TextMMD("Install Heim to connect audio.", modifier = Modifier.padding(16.dp))
+            }
+            DottedDivider()
+            TextMMD("Listening progress", modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.titleLarge)
+            TextMMD("Save your place when the other device is offline. This permission covers playback progress only.", modifier = Modifier.padding(horizontal = 16.dp))
             when {
                 state.busy -> TextMMD(state.status, modifier = Modifier.padding(16.dp))
                 else -> {

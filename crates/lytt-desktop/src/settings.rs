@@ -27,7 +27,6 @@ impl Lytt {
         let about_section = self.about_section(cx);
         let theme = cx.theme();
         let settings = self.settings.clone();
-        let phone = format::device_name(&self.device);
 
         let library = h_flex()
             .gap_2()
@@ -125,47 +124,17 @@ impl Lytt {
                     )
                     .child(iroh_section)
                     .child(self.home_panel.clone())
-                    .child(
-                        section(format!("On the {phone}"), cx)
-                            .child(row(
-                                "Send straight away",
-                                "Whatever you pick is sent over Iroh as soon as it has downloaded, \
-                                 or as soon as your Kompakt comes online. Turn off to send by hand.",
-                                toggle("auto-send", settings.auto_send, |s, on| s.auto_send = on),
-                                false,
-                                cx,
-                            ))
-                            .child(row(
-                                "Sort into Music and Podcasts",
-                                "Shows and channels go to the phone's Podcasts folder, songs \
-                                 and playlists to Music. Turn off to put everything in Music.",
-                                toggle("device-categories", settings.device_categories, |s, on| {
-                                    s.device_categories = on
-                                }),
-                                false,
-                                cx,
-                            ))
-                            .child(row(
-                                "A folder for each show",
-                                "Each show, channel or playlist gets a folder of its own. Turn \
-                                 off to leave the files loose.",
-                                toggle("device-subfolders", settings.device_subfolders, |s, on| {
-                                    s.device_subfolders = on
-                                }),
-                                false,
-                                cx,
-                            ))
-                            .child(row(
-                                "Date in front of episode titles",
-                                "Titles become “2026-11-14 Episode name”, which keeps a show in \
-                                 order in the phone's player.",
-                                toggle("date-prefix", settings.date_prefix_titles, |s, on| {
-                                    s.date_prefix_titles = on
-                                }),
-                                false,
-                                cx,
-                            )),
-                    )
+                    .child(self.audio_panel.clone())
+                    .child(section("File names", cx).child(row(
+                        "Date in front of episode titles",
+                        "Titles become “2026-11-14 Episode name”, which keeps a show in \
+                                 order in the library.",
+                        toggle("date-prefix", settings.date_prefix_titles, |s, on| {
+                            s.date_prefix_titles = on
+                        }),
+                        false,
+                        cx,
+                    )))
                     .child(section("YouTube", cx).child(row(
                         "Leave out Shorts",
                         "Channels list their full-length videos and live streams only.",
@@ -177,19 +146,9 @@ impl Lytt {
                     )))
                     .child(
                         section("On this computer", cx)
-                            .child(row(
-                                "Keep a copy here too",
-                                "Normally audio only passes through this computer on its way \
-                                 to the phone. Turn on to keep every file in a folder as well.",
-                                toggle("keep-copy", settings.keep_local_copy, |s, on| {
-                                    s.keep_local_copy = on
-                                }),
-                                false,
-                                cx,
-                            ))
                             .when(settings.keep_local_copy, |section| {
                                 section.child(row(
-                                    "Folder for copies",
+                                    "Library folder",
                                     "A new folder is used for new downloads; files already \
                                      downloaded stay where they are.",
                                     library.into_any_element(),
@@ -256,7 +215,7 @@ impl Lytt {
             if status.direct_only {
                 "Listening · Local only".to_string()
             } else {
-                "Waiting for Kompakt".to_string()
+                "Waiting for phone".to_string()
             }
         } else {
             "Not paired".to_string()
@@ -266,7 +225,7 @@ impl Lytt {
         let ticket_copied = self.copied_key == Some("pair-ticket");
         let endpoint_for_copy = endpoint_id.clone();
 
-        section("Kompakt Sync (Iroh P2P)", cx)
+        section("Connected devices & apps", cx)
             .child(
                 h_flex()
                     .py_3()
@@ -278,14 +237,15 @@ impl Lytt {
                     .child(
                         h_flex()
                             .gap_2p5()
+                            .flex_1().min_w_0()
                             .items_center()
-                            .child(div().size(px(8.)).rounded_full().bg(status_dot))
+                            .child(div().flex_none().size(px(8.)).rounded_full().bg(status_dot))
                             .child(
-                                v_flex()
+                                v_flex().flex_1().min_w_0()
                                     .gap_0p5()
                                     .child(
                                         div()
-                                            .text_sm()
+                                            .text_sm().truncate()
                                             .font_weight(FontWeight::MEDIUM)
                                             .child(status_label),
                                     )
@@ -293,7 +253,7 @@ impl Lytt {
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child("End-to-end encrypted peer-to-peer sync over Iroh 1.7 QUIC. No USB cable or central server."),
+                                            .child("Share your library with your phone. Downloads stay on the device you choose."),
                                     ),
                             ),
                     )
@@ -307,7 +267,7 @@ impl Lytt {
                                         .primary()
                                         .small()
                                         .icon(icon(LyttIcon::QrCode))
-                                        .label("Pair Kompakt")
+                                        .label("Pair phone")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.start_pairing(window, cx);
                                         })),
@@ -321,7 +281,7 @@ impl Lytt {
                                             crate::dialogs::prompt_text(
                                                 window,
                                                 cx,
-                                                "Pair with Kompakt ticket",
+                                                "Pair with phone ticket",
                                                 "atlify1_…",
                                                 "",
                                                 "Pair",
@@ -377,13 +337,13 @@ impl Lytt {
                                     div()
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child("Scan with Lytt on your Kompakt"),
+                                        .child("Scan with Lytt on your phone"),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child("Open Lytt -> Settings -> Desktop Sync -> Scan desktop QR on your Kompakt."),
+                                        .child("Open Lytt -> Settings -> Computer -> Scan desktop QR on your phone."),
                                 )
                                 .child(
                                     div()
@@ -510,7 +470,7 @@ impl Lytt {
                                         theme.muted_foreground.opacity(0.4)
                                     }),
                             )
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(peer.name))
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Phone"))
                             .child(
                                 div()
                                     .flex_1()

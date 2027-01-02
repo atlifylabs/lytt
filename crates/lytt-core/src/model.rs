@@ -135,6 +135,7 @@ impl EpisodeState {
 
 #[derive(Debug, Clone)]
 pub struct Episode {
+    pub library: LibraryState,
     pub id: EpisodeId,
     /// `None` for one-off downloads and for episodes kept after unsubscribing.
     pub feed_id: Option<FeedId>,
@@ -177,7 +178,31 @@ pub struct Episode {
     pub playback_pos_secs: u32,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct LibraryState {
+    pub pinned: bool,
+    pub liked: bool,
+    pub played_ms: u64,
+    pub position_ms: u64,
+    pub phone_update_ms: u64,
+    pub phone_position_ms: u64,
+    pub audio_id: Option<String>,
+    pub stored: bool,
+    pub file_stamp: Option<String>,
+}
 impl Episode {
+    /// The newer player wins, including a deliberate return to the beginning.
+    pub fn resume_ms(&self) -> u64 {
+        if self.library.played_ms > self.library.phone_update_ms {
+            self.library.position_ms
+        } else if self.listened {
+            0
+        } else {
+            self.library
+                .phone_position_ms
+                .max(u64::from(self.playback_pos_secs) * 1000)
+        }
+    }
     pub fn on_device(&self) -> bool {
         self.device_path.is_some()
     }
@@ -206,7 +231,7 @@ impl Episode {
 
     /// On this computer and not yet on the phone.
     pub fn waiting_for_device(&self) -> bool {
-        self.state == EpisodeState::Downloaded && self.device_path.is_none()
+        self.state == EpisodeState::Downloaded && self.device_path.is_none() && !self.library.pinned
     }
 
     /// Who it is by: the track's artist, or the show.
@@ -314,11 +339,11 @@ pub struct Settings {
     /// Sort what goes to the phone into its Music and Podcasts folders,
     /// instead of putting everything under `device_dir`.
     pub device_categories: bool,
-    /// Keep the audio on this computer after it has reached the phone.
-    /// Off by default: the computer is only a stop on the way.
+    /// Keep downloads after transfer. Explicit offline copies always stay.
     pub keep_local_copy: bool,
     /// Send to the phone as soon as a download finishes, or as soon as the
     /// phone is plugged in.
+    #[serde(default = "legacy_auto_send")]
     pub auto_send: bool,
     /// Put the date in front of episode titles and file names.
     pub date_prefix_titles: bool,
@@ -331,6 +356,11 @@ pub struct Settings {
     pub theme: ThemeChoice,
 }
 
+// A settings document written before the switch had implicit auto-send.
+fn legacy_auto_send() -> bool {
+    true
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -338,8 +368,8 @@ impl Default for Settings {
             device_dir: "Music".into(),
             device_subfolders: true,
             device_categories: true,
-            keep_local_copy: false,
-            auto_send: true,
+            keep_local_copy: true,
+            auto_send: false,
             date_prefix_titles: false,
             skip_shorts: true,
             wifi: false,
@@ -519,6 +549,7 @@ mod tests {
 
     fn stub_episode(page_url: Option<&str>, media_url: Option<&str>) -> Episode {
         Episode {
+            library: Default::default(),
             id: 1,
             feed_id: None,
             show: String::new(),

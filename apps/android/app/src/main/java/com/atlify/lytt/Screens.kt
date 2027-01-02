@@ -55,6 +55,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -160,6 +161,8 @@ fun MusicApp(
     tracks: List<Track>,
     playlists: List<PlaylistModel>,
     musicSort: SortOrder,
+    musicStatus: StatusFilter,
+    onMusicStatusChange: (StatusFilter) -> Unit,
     podcastSort: SortOrder,
     podcastStatus: StatusFilter,
     bookSort: SortOrder,
@@ -312,11 +315,12 @@ fun MusicApp(
         }
         Screen.MusicSort -> {
             FilterSortScreen(
-                title = "Sort Music",
-                status = null,
+                title = "Filter & Sort",
+                status = musicStatus,
+                choices = listOf(StatusFilter.ALL, StatusFilter.OFFLINE),
                 sort = musicSort,
                 sortOptions = MusicSortOptions,
-                onStatusChange = {},
+                onStatusChange = onMusicStatusChange,
                 onSortChange = onMusicSortChange,
                 onReset = onResetMusicSort,
                 onBack = { pop() },
@@ -664,6 +668,7 @@ fun MusicApp(
                         subTab = musicSubTab,
                         onSubTabChange = { musicSubTab = it },
                         sort = musicSort,
+                        status = musicStatus,
                         songsState = songsListState,
                         artistsState = artistsListState,
                         albumsState = albumsListState,
@@ -823,6 +828,7 @@ private fun MusicTabScreen(
     subTab: MusicSubTab,
     onSubTabChange: (MusicSubTab) -> Unit,
     sort: SortOrder,
+    status: StatusFilter,
     songsState: LazyListState,
     artistsState: LazyListState,
     albumsState: LazyListState,
@@ -836,8 +842,8 @@ private fun MusicTabScreen(
     onTrackActions: (Track) -> Unit,
     onDeleteTrack: (Track) -> Unit,
 ) {
-    val songs = remember(tracks, sort) {
-        LibraryLogic.sortTracks(tracks.filter { it.isMusic }, sort)
+    val songs = remember(tracks, sort, status) {
+        LibraryLogic.sortTracks(LibraryLogic.filterTracks(tracks, CategoryFilter.MUSIC, status), sort)
     }
     val groups = remember(tracks, subTab) {
         when (subTab) {
@@ -905,7 +911,11 @@ private fun MusicTabScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     TextMMD(
-                        if (editing) "Tap for actions · × to delete" else "${sort.label} · ${songs.size}",
+                        when {
+                            editing -> "Tap for actions"
+                            status == StatusFilter.OFFLINE -> "Offline · ${sort.label} · ${songs.size}"
+                            else -> "${sort.label} · ${songs.size}"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -914,7 +924,9 @@ private fun MusicTabScreen(
                 DottedDivider(inset = 0.dp)
 
                 if (songs.isEmpty()) {
-                    EmptyNote("No music yet")
+                    if (status == StatusFilter.OFFLINE) {
+                        EmptyNote("No offline songs yet", action = "Filter & Sort", onAction = onSort)
+                    } else EmptyNote("No music yet")
                     return
                 }
 
@@ -1555,6 +1567,57 @@ private fun PlaylistDetailScreen(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
+internal fun OfflineButton(track: Track, inPlayer: Boolean = false) {
+    val copy = track.copyInfo ?: return
+    val context = LocalContext.current
+    val pending by SharedAudio.pending.collectAsState()
+    val busy = copy.id in pending
+    var confirm by remember(copy.id, copy.downloaded) { mutableStateOf(false) }
+    val title = when {
+        busy && copy.downloaded -> "Removing…"
+        busy -> "Saving…"
+        copy.downloaded -> "Remove download"
+        !copy.available -> copy.label
+        else -> "Download for offline"
+    }
+    val action = {
+        when {
+            busy -> Unit
+            copy.downloaded && !copy.computer && !copy.backedUp ->
+                SharedAudio.notify(context, "Reconnect your computer to check for another copy.")
+            copy.downloaded -> confirm = true
+            !copy.available -> SharedAudio.notify(context, "Connect your computer or Heim first.")
+            else -> SharedAudio.changeDownload(context, track)
+        }
+    }
+    val icon = if (copy.downloaded) Icons.Filled.CheckCircle else Icons.Filled.Download
+    if (inPlayer) {
+        SecondaryButton(title, Modifier.fillMaxWidth(), enabled = !busy, onClick = action)
+    } else {
+        ActionRow(icon, title, onClick = action)
+    }
+    if (confirm) {
+        val palette = LocalEinkPalette.current
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirm = false },
+            containerColor = palette.canvas,
+            titleContentColor = palette.ink, textContentColor = palette.ink,
+            title = { TextMMD("Remove download?") },
+            text = { TextMMD("Remove this phone’s copy of “${track.title}”? It stays in your library. You’ll need a connection to play it again.") },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = {
+                    confirm = false
+                    SharedAudio.changeDownload(context, track)
+                }) { TextMMD("Remove", color = palette.ink) }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { confirm = false }) { TextMMD("Cancel", color = palette.ink) }
+            }
+        )
+    }
+}
+
+@Composable
 private fun CleanTrackRow(
     track: Track,
     playing: Boolean,
@@ -1562,6 +1625,32 @@ private fun CleanTrackRow(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
+    if (track.copyInfo != null) {
+        Row(Modifier.fillMaxWidth().height(RowHeight)
+            .combinedClickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+                onLongClick = onLongClick,
+            ).padding(start = Gutter, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                TextMMD(if (playing) "▶ ${track.title}" else track.title,
+                    style = MaterialTheme.typography.titleMedium, maxLines = 1,
+                    fontWeight = if (playing) FontWeight.Bold else FontWeight.Medium,
+                    overflow = TextOverflow.Ellipsis)
+                TextMMD(listOf(track.copyInfo.label, track.subtitleLabel).filter(String::isNotBlank).joinToString(" · "),
+                    style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            TextMMD(
+                LibraryLogic.formatDuration(track.durationMs),
+                modifier = Modifier.padding(horizontal = 8.dp),
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+            )
+        }
+        return
+    }
     val context = LocalContext.current
     if (track.supportsResume) {
         val dateText = track.publishedAtSec
@@ -1719,7 +1808,9 @@ private fun EditLibraryRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        IconButton(onClick = onDelete) { Icon(Icons.Filled.Close, "Delete file") }
+        if (track.copyInfo == null) {
+            IconButton(onClick = onDelete) { Icon(Icons.Filled.Close, "Delete file") }
+        }
     }
 }
 
@@ -1836,7 +1927,8 @@ private fun SearchScreen(
 @Composable
 private fun FilterSortScreen(
     title: String,
-    status: StatusFilter?,
+    status: StatusFilter,
+    choices: List<StatusFilter> = StatusFilter.entries,
     sort: SortOrder,
     sortOptions: List<SortOrder>,
     onStatusChange: (StatusFilter) -> Unit,
@@ -1855,17 +1947,17 @@ private fun FilterSortScreen(
                 .padding(Gutter),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            if (status != null) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextMMD("Status", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextMMD("Status", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                choices.chunked(2).forEach { pair ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        StatusFilter.entries.forEach { s ->
+                        pair.forEach { s ->
                             ChoiceButton(s.label, s == status, Modifier.weight(1f)) { onStatusChange(s) }
                         }
                     }
                 }
-                DottedDivider(inset = 0.dp)
             }
+            DottedDivider(inset = 0.dp)
 
             Column {
                 TextMMD("Sort by", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
@@ -1938,7 +2030,11 @@ private fun TrackActionsScreen(
             )
         }
         DottedDivider(inset = 0.dp)
-        Column(Modifier.weight(1f)) {
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            if (track.copyInfo != null) {
+                OfflineButton(track)
+                DottedDivider()
+            }
             if (onRemoveFromQueue != null) {
                 ActionRow(Icons.Filled.PlaylistRemove, "Remove from queue", onClick = onRemoveFromQueue)
                 DottedDivider()
@@ -1979,7 +2075,9 @@ private fun TrackActionsScreen(
                 }
                 DottedDivider()
             }
-            ActionRow(Icons.Filled.Delete, "Delete", onClick = onDelete)
+            if (track.copyInfo == null) {
+                ActionRow(Icons.Filled.Delete, "Delete file", onClick = onDelete)
+            }
             DottedDivider()
         }
     }
@@ -2233,8 +2331,9 @@ private fun SettingsScreen(
                 .weight(1f)
                 .verticalScroll(rememberScrollState()),
         ) {
+            TextMMD("Connected devices & apps", modifier = Modifier.padding(Gutter), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             SettingsNavRow(
-                title = "Desktop Sync",
+                title = "Computer",
                 detail = syncDetail,
                 onClick = onOpenDesktopSync,
             )
@@ -2289,7 +2388,7 @@ private fun DesktopSyncScreen(
 ) {
     val palette = LocalEinkPalette.current
     Column(Modifier.fillMaxSize().background(palette.canvas)) {
-        AppBar("Desktop Sync", onBack = onBack)
+        AppBar("Computer", onBack = onBack)
         Column(
             Modifier
                 .weight(1f)

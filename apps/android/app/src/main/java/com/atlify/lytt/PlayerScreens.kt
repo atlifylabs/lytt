@@ -211,7 +211,7 @@ fun NowPlayingScreen(
             },
             onBack = onBack,
             actions = {
-                IconButton(onClick = { onDelete(track) }) {
+                if (track.copyInfo == null) IconButton(onClick = { onDelete(track) }) {
                     Icon(Icons.Filled.Delete, "Delete", tint = LocalEinkPalette.current.ink)
                 }
                 IconButton(onClick = onOpenQueue) {
@@ -242,7 +242,9 @@ fun NowPlayingScreen(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (track.isMusic && track.album.isNotBlank()) {
+                if (track.copyInfo != null) {
+                    TextMMD(track.copyInfo.label, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                } else if (track.isMusic && track.album.isNotBlank()) {
                     TextMMD(
                         track.album,
                         style = MaterialTheme.typography.bodySmall,
@@ -382,6 +384,10 @@ fun NowPlayingScreen(
                         active = false,
                         onClick = { onAddToPlaylist(track) },
                     )
+                }
+                if (track.copyInfo != null) {
+                    Spacer(Modifier.height(12.dp))
+                    OfflineButton(track, inPlayer = true)
                 }
             }
         }

@@ -21,6 +21,7 @@ impl Lytt {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let body = match self.selection {
+            Selection::Library | Selection::Queue => self.library_page(cx),
             Selection::Settings => self.render_settings(window, cx).into_any_element(),
             Selection::Feed(_) => match self.selected_feed().cloned() {
                 Some(feed) => v_flex()
@@ -34,7 +35,7 @@ impl Lytt {
             Selection::Latest => v_flex()
                 .size_full()
                 .child(self.plain_header(
-                    "Latest",
+                    "Discover",
                     "The newest episodes from the shows you follow.".to_string(),
                     Vec::new(),
                     cx,
@@ -44,8 +45,7 @@ impl Lytt {
             Selection::Phone => {
                 let all_taken = self.engine.taken();
                 let actions = self.phone_actions(&all_taken, cx);
-                let title: SharedString =
-                    format!("On {}", format::device_name(&self.device)).into();
+                let title: SharedString = "Downloads".into();
                 let summary = self.phone_summary(&all_taken);
                 let filters = self.phone_filter_bar(&all_taken, cx);
                 v_flex()
@@ -160,102 +160,10 @@ impl Lytt {
     }
 
     fn phone_summary(&self, all_taken: &[lytt_core::Episode]) -> String {
-        let on_phone = all_taken.iter().filter(|e| e.on_device()).count();
-        let listened = all_taken
-            .iter()
-            .filter(|e| e.on_device() && !e.remove_pending && e.listened)
-            .count();
-        let in_progress = all_taken
-            .iter()
-            .filter(|e| e.on_device() && !e.remove_pending && e.in_progress())
-            .count();
-        let waiting = all_taken.iter().filter(|e| e.waiting_for_device()).count();
-        let coming = all_taken.iter().filter(|e| e.state.is_busy()).count();
-        let failed = all_taken
-            .iter()
-            .filter(|e| e.state == EpisodeState::Failed)
-            .count();
-        if on_phone + waiting + coming + failed == 0 {
-            return "Nothing yet. Whatever you pick goes straight to the phone.".to_string();
-        }
-        let mut parts = Vec::new();
-        if on_phone > 0 || waiting + coming > 0 {
-            parts.push(format::count(on_phone, "item", "items"));
-        }
-        if listened > 0 {
-            parts.push(format!("{listened} listened"));
-        }
-        if in_progress > 0 {
-            parts.push(format!("{in_progress} in progress"));
-        }
-        if coming > 0 {
-            parts.push(format!("{coming} downloading"));
-        }
-        if waiting > 0 {
-            parts.push(format!("{waiting} waiting to be sent"));
-        }
-        if failed > 0 {
-            parts.push(format!("{failed} failed"));
-        }
-        if !self.phone_connected() && on_phone > 0 {
-            parts.push("as of the last time it was connected".to_string());
-        }
-        parts.join("  ·  ")
-    }
-
-    fn remove_listened_button(
-        &self,
-        id: &'static str,
-        episodes: &[lytt_core::Episode],
-        scope_note: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let ids: Vec<lytt_core::EpisodeId> = episodes
-            .iter()
-            .filter(|e| e.on_device() && !e.remove_pending && e.listened)
-            .map(|e| e.id)
-            .collect();
-        let count = ids.len();
-        if count == 0 {
-            return None;
-        }
-        let phone = format::device_name(&self.device);
-        let engine = self.engine.clone();
-        let timing = if self.phone_connected() {
-            "They are deleted from the phone now."
-        } else {
-            "The phone isn't connected, so they are deleted the next time it is."
-        };
-        let note = match scope_note {
-            Some(scope) => format!("{scope} {timing}"),
-            None => timing.to_string(),
-        };
-        Some(
-            Button::new(id)
-                .ghost()
-                .small()
-                .icon(crate::icons::icon(crate::icons::LyttIcon::Trash))
-                .label(format!("Remove listened ({count})"))
-                .tooltip(format!(
-                    "Delete listened items in this view from the {phone}"
-                ))
-                .on_click(cx.listener(move |_, _, window, cx| {
-                    let engine = engine.clone();
-                    let ids = ids.clone();
-                    crate::dialogs::confirm(
-                        window,
-                        cx,
-                        "Remove listened?",
-                        format!(
-                            "{} listened will be removed from your {phone}.",
-                            format::count(count, "item", "items")
-                        ),
-                        note.clone(),
-                        "Remove",
-                        move |_, _| engine.remove_from_device_many(ids.clone()),
-                    );
-                }))
-                .into_any_element(),
+        let local = all_taken.iter().filter(|e| e.local_path.is_some()).count();
+        format!(
+            "{} on this computer",
+            format::count(local, "download", "downloads")
         )
     }
 
@@ -265,35 +173,7 @@ impl Lytt {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut actions = Vec::new();
-        let phone = format::device_name(&self.device);
         let has_failed = all_taken.iter().any(|e| e.state == EpisodeState::Failed);
-        if self.phone_connected() {
-            actions.push(
-                Button::new("sync-phone")
-                    .ghost()
-                    .small()
-                    .icon(crate::icons::icon(crate::icons::LyttIcon::RefreshCw))
-                    .label("Refresh")
-                    .tooltip(format!("Re-check what is on the {phone}"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.engine.sync_device();
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
-        }
-        let scope_note = match self.phone_kind {
-            MediaKindFilter::All => None,
-            kind => Some(format!(
-                "Only listened items in {} are affected.",
-                kind.label()
-            )),
-        };
-        if let Some(btn) =
-            self.remove_listened_button("remove-listened-phone", &self.episodes, scope_note, cx)
-        {
-            actions.push(btn);
-        }
         if has_failed {
             actions.push(
                 Button::new("clear-failed")
@@ -306,19 +186,6 @@ impl Lytt {
                         this.engine.clear_failed();
                         cx.notify();
                     }))
-                    .into_any_element(),
-            );
-        }
-        // Only useful while something is sitting on this computer.
-        if self.waiting_for_phone > 0 {
-            actions.push(
-                Button::new("copy-to-folder")
-                    .ghost()
-                    .small()
-                    .icon(crate::icons::icon(crate::icons::LyttIcon::Copy))
-                    .label("Copy to folder…")
-                    .tooltip("Copy what is waiting to an SD card or any folder instead")
-                    .on_click(cx.listener(|this, _, window, cx| this.copy_to_folder(window, cx)))
                     .into_any_element(),
             );
         }
@@ -338,34 +205,35 @@ impl Lytt {
 
     fn playlist_actions(&mut self, pl: &Playlist, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut actions = Vec::new();
+        if self
+            .episodes
+            .iter()
+            .any(|e| e.local_path.is_some() || e.on_device() || e.library.stored)
+        {
+            actions.push(self.play_all(false, cx));
+        }
         let pid = pl.id;
         let name = pl.name.clone();
-        let phone = format::device_name(&self.device);
-        let missing = pl.track_count.saturating_sub(pl.on_device_count);
+        let missing = self
+            .episodes
+            .iter()
+            .filter(|e| {
+                !e.on_device() && e.local_path.is_none() && !e.library.stored && !e.state.is_busy()
+            })
+            .count();
         if missing > 0 {
             actions.push(
                 Button::new("playlist-download-all")
                     .primary()
                     .small()
                     .icon(crate::icons::icon(crate::icons::LyttIcon::ArrowDownToLine))
-                    .label(format!("Put {missing} on {phone}"))
+                    .label(format!("Download {missing}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.engine.download_playlist(pid);
                         cx.notify();
                     }))
                     .into_any_element(),
             );
-        }
-        if let Some(btn) = self.remove_listened_button(
-            "remove-listened-playlist",
-            &self.episodes,
-            Some(format!(
-                "Only listened items in \"{}\" are affected.",
-                pl.name
-            )),
-            cx,
-        ) {
-            actions.push(btn);
         }
         let rename_name = name.clone();
         actions.push(
@@ -402,7 +270,7 @@ impl Lytt {
                         cx,
                         "Delete playlist?",
                         name.clone(),
-                        "The playlist is removed, but the audio files stay on your phone.",
+                        "This removes the playlist. Your audio files stay in your library.",
                         "Delete",
                         move |_, _| {
                             engine.delete_playlist(pid);
@@ -414,7 +282,7 @@ impl Lytt {
         actions
     }
 
-    fn plain_header(
+    pub(crate) fn plain_header(
         &self,
         title: impl Into<SharedString>,
         subtitle: String,
@@ -457,7 +325,6 @@ impl Lytt {
         let theme = cx.theme();
         let id = feed.id;
         let refreshing = self.refreshing > 0;
-        let phone = format::device_name(&self.device);
         let takeable = self.takeable();
         // A playlist is usually wanted whole; a show, a few at a time.
         let take = if feed.kind.is_collection() {
@@ -465,9 +332,9 @@ impl Lytt {
                 .small()
                 .icon(crate::icons::icon(crate::icons::LyttIcon::ArrowDownToLine))
                 .label(if takeable == feed.episode_count as usize {
-                    format!("Put all {takeable} on the {phone}")
+                    format!("Download all {takeable}")
                 } else {
-                    format!("Put the other {takeable} on the {phone}")
+                    format!("Download {takeable} more")
                 })
                 .disabled(takeable == 0)
                 .on_click(cx.listener(|this, _, _, cx| this.take(None, cx)))
@@ -475,7 +342,7 @@ impl Lytt {
             Button::new("take-latest")
                 .small()
                 .icon(crate::icons::icon(crate::icons::LyttIcon::ArrowDownToLine))
-                .label(format!("Put the latest 3 on the {phone}"))
+                .label("Download latest 3")
                 .disabled(takeable == 0)
                 .on_click(cx.listener(|this, _, _, cx| this.take(Some(3), cx)))
         };
@@ -510,7 +377,7 @@ impl Lytt {
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(format::feed_meta(feed, &phone)),
+                                    .child(format::feed_meta(feed)),
                             )
                             .when(!feed.description.is_empty(), |column| {
                                 column.child(
@@ -545,15 +412,6 @@ impl Lytt {
                 h_flex()
                     .gap_1()
                     .child(take)
-                    .children(self.remove_listened_button(
-                        "remove-listened-feed",
-                        &self.episodes,
-                        Some(format!(
-                            "Only listened items in \"{}\" are affected.",
-                            feed.title
-                        )),
-                        cx,
-                    ))
                     .when(feed.kind.is_collection(), |row| {
                         row.child(
                             Button::new("save-as-playlist")
@@ -561,7 +419,7 @@ impl Lytt {
                                 .small()
                                 .icon(crate::icons::icon(crate::icons::LyttIcon::Music))
                                 .label("Save as playlist")
-                                .tooltip("Create a Kompakt playlist from these tracks")
+                                .tooltip("Create a playlist from these tracks")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(pid) = this.engine.create_playlist_from_feed(id) {
                                         this.select(Selection::Playlist(pid), cx);
@@ -607,7 +465,7 @@ impl Lytt {
             )
     }
 
-    fn episode_list(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn episode_list(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if self.episodes.is_empty() {
             let text = match self.selection {
                 Selection::Phone
@@ -616,10 +474,7 @@ impl Lytt {
                 {
                     "No items match this filter."
                 }
-                Selection::Phone => {
-                    "Pick an episode or a track and press its arrow. It is downloaded and \
-                     sent to the phone in one go."
-                }
+                Selection::Phone => "Downloads from Discover and your library appear here.",
                 Selection::Latest => "No episodes yet. Try refreshing.",
                 _ => "Nothing is listed here yet.",
             };
@@ -716,12 +571,12 @@ impl Lytt {
                 v_flex()
                     .items_center()
                     .gap_2()
-                    .child(crate::theme::mono_eyebrow("Mudita Kompakt", cx))
+                    .child(crate::theme::mono_eyebrow("Discover", cx))
                     .child(
                         div()
                             .text_3xl()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Audio for your Kompakt"),
+                            .child("Find something to listen to"),
                     )
                     .child(
                         div()
@@ -731,8 +586,7 @@ impl Lytt {
                             .text_color(theme.muted_foreground)
                             .child(
                                 "Paste a podcast, a YouTube channel or playlist, a Spotify \
-                                 playlist or album, or a single video or song. Lytt downloads \
-                                 the audio and puts it on your phone.",
+                                 playlist or album, or a single video or song. Choose what to download to your library.",
                             ),
                     ),
             )
@@ -748,7 +602,7 @@ impl Lytt {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("Tip: copy a link first and Lytt will offer it when you press Add."),
+                    .child("Copy a link first and Lytt will offer it when you press Add."),
             )
     }
 }

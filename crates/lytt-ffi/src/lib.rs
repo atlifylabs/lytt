@@ -1,7 +1,8 @@
 //! BoltFFI 0.32.1 bridge exposing Lytt's Iroh 1.7 peer-to-peer sync engine to Kotlin on Android/Kompakt.
 
+use lytt_sync::mobile::{Library, Reader};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use boltffi::*;
 use lytt_sync::{LyttSyncNode, PairedPeer, StorageCallback, StorageStats, SyncStatus};
@@ -23,18 +24,24 @@ fn ffi_err(e: impl std::fmt::Display) -> LyttFfiError {
 /// Foreground, user-initiated phone setup. Only the Android UI selects an operation.
 #[export]
 pub fn phone_home(data_dir: String, action: String, input: String) -> Result<String, LyttFfiError> {
-    if !matches!(
-        action.as_str(),
-        "start-client" | "confirm-client" | "discard-client"
-    ) {
+    let (audio, action) = match action.strip_prefix("audio-") {
+        Some(a) => (true, a),
+        None => (false, action.as_str()),
+    };
+    if !matches!(action, "start-client" | "confirm-client" | "discard-client") {
         return Err(ffi_err("Unsupported connection request"));
     }
-    let home = atlify_heim::Home::new(std::path::Path::new(&data_dir), atlify_heim::App::Lytt);
+    let root = std::path::Path::new(&data_dir);
+    let home = if audio {
+        Library::new(root).home
+    } else {
+        atlify_heim::Home::new(root, atlify_heim::App::Lytt)
+    };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(ffi_err)?
-        .block_on(home.phone_action(&action, input))
+        .block_on(home.phone_action(action, input))
         .map_err(ffi_err)
 }
 
@@ -128,12 +135,69 @@ impl StorageCallback for KotlinStorageBridge {
 #[export]
 pub struct LyttNode {
     home: atlify_heim::Home,
-    rt: tokio::runtime::Runtime,
+    rt: Arc<tokio::runtime::Runtime>,
+    audio: Library,
+    streams: Mutex<std::collections::HashMap<i64, Arc<Mutex<Reader>>>>,
+    next: std::sync::atomic::AtomicI64,
     node: LyttSyncNode,
 }
 
 #[export]
 impl LyttNode {
+    pub fn enable_audio(&self, enabled: bool) -> Result<(), LyttFfiError> {
+        self.audio.home.set_enabled(enabled).map_err(ffi_err)
+    }
+    pub fn audio_catalog(&self, local: String, sync: bool) -> Result<String, LyttFfiError> {
+        self.audio
+            .update(
+                &self.node,
+                &self.rt,
+                serde_json::from_str(&local).map_err(ffi_err)?,
+                sync,
+            )
+            .map_err(ffi_err)
+    }
+    pub fn download_audio(&self, id: String) -> Result<(), LyttFfiError> {
+        self.audio
+            .save(&self.node, self.rt.clone(), &id)
+            .map_err(ffi_err)
+    }
+    pub fn remove_download(&self, id: String) -> Result<(), LyttFfiError> {
+        self.audio
+            .remove(&self.node, &self.rt, &id)
+            .map_err(ffi_err)
+    }
+    pub fn open_track(&self, id: String) -> Result<i64, LyttFfiError> {
+        let reader = self
+            .audio
+            .open(&self.node, self.rt.clone(), &id)
+            .map_err(ffi_err)?;
+        let key = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.streams
+            .lock()
+            .unwrap()
+            .insert(key, Arc::new(Mutex::new(reader)));
+        Ok(key)
+    }
+    pub fn read_track(&self, key: i64, position: i64, count: i32) -> Result<Vec<u8>, LyttFfiError> {
+        let reader = self
+            .streams
+            .lock()
+            .unwrap()
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| ffi_err("closed stream"))?;
+        let mut guard = reader.lock().unwrap();
+        guard
+            .read_at(
+                position.try_into().map_err(ffi_err)?,
+                count.try_into().map_err(ffi_err)?,
+            )
+            .map_err(ffi_err)
+    }
+    pub fn close_track(&self, key: i64) {
+        self.streams.lock().unwrap().remove(&key);
+    }
     pub fn import_heim(&self, bytes: Vec<u8>) -> Result<String, LyttFfiError> {
         self.home.import(&bytes).map_err(ffi_err)
     }
@@ -172,8 +236,16 @@ impl LyttNode {
         let bridge = Arc::new(KotlinStorageBridge { cb: callback });
         let root = (!storage_root.trim().is_empty()).then(|| PathBuf::from(storage_root));
         let home = atlify_heim::Home::new(std::path::Path::new(&data_dir), atlify_heim::App::Lytt);
+        let audio = Library::new(std::path::Path::new(&data_dir));
         let node = LyttSyncNode::open(data_dir, root, device_name, bridge).map_err(ffi_err)?;
-        Ok(Self { rt, node, home })
+        Ok(Self {
+            rt: Arc::new(rt),
+            node,
+            home,
+            audio,
+            streams: Default::default(),
+            next: Default::default(),
+        })
     }
 
     pub fn start_sync_with_mode(&self, direct_only: bool) -> Result<FfiSyncStatus, LyttFfiError> {

@@ -38,6 +38,17 @@ class LibraryTest {
     )
 
     @Test
+    fun offline_filter_includes_originals_and_downloads_but_excludes_streams() {
+        val local = track(1, "Original")
+        val copy = AudioCopy("id", 100, downloaded = false, computer = true, home = true, backedUp = true)
+        val stream = track(2, "Remote").copy(copyInfo = copy)
+        val saved = track(3, "Saved").copy(copyInfo = copy.copy(downloaded = true, computer = false, home = false))
+        val library = listOf(local, stream, saved)
+        assertEquals(listOf(local, saved), LibraryLogic.filterTracks(library, CategoryFilter.MUSIC, StatusFilter.OFFLINE))
+        assertEquals(library, LibraryLogic.filterTracks(library, CategoryFilter.MUSIC, StatusFilter.ALL))
+    }
+
+    @Test
     fun m3u8_round_trip_deduplicates_paths() {
         val t1 = track(1, "Alpha", "Artist A", durationMs = 215_000L)
         val t2 = track(2, "Beta", "Artist B", durationMs = 120_000L)

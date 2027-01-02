@@ -226,6 +226,12 @@ fn audio_goes_straight_to_the_phone_and_stays_in_step_with_it() {
     };
     let engine = &world.engine;
     assert_eq!(engine.check_device(), DeviceStatus::Disconnected);
+    let mut settings = engine.settings();
+    assert!(settings.keep_local_copy && !settings.auto_send);
+    // Exercise the opt-in phone-first workflow, including temporary outbox files.
+    settings.auto_send = true;
+    settings.keep_local_copy = false;
+    engine.update_settings(settings);
 
     // ---- subscribe ------------------------------------------------------
     let feed = world.subscribe(&format!("{base}/feed.xml"));
@@ -505,6 +511,18 @@ fn audio_goes_straight_to_the_phone_and_stays_in_step_with_it() {
     world.until("the removal over Wi-Fi", || {
         !world.episode(first).on_device()
     });
+    world.settle();
+    assert!(
+        world
+            .episode(first)
+            .local_path
+            .as_deref()
+            .is_some_and(Path::is_file)
+    );
+    assert!(
+        !world.episode(first).on_device(),
+        "automatic transfer must not undo removal"
+    );
     world.download(first);
     world.until("the send over Wi-Fi", || world.episode(first).on_device());
 

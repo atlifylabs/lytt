@@ -13,7 +13,7 @@ powershell.exe -NoProfile -Command "
   \$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut(\$link)
   \$shortcut.TargetPath = '$EXE_WIN'
   \$shortcut.WorkingDirectory = Split-Path '$EXE_WIN'
-  \$shortcut.Description = 'Music, podcasts, and synced audio for desktop and Mudita Kompakt'
+  \$shortcut.Description = 'Music and podcasts on your computer and phone'
   \$shortcut.Save()
   Write-Output \"Start menu shortcut: \$link\"
 " | tr -d '\r'

@@ -3,7 +3,7 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lytt_core::{Episode, EpisodeId, EpisodeState, FeedKind, Phase, PlaylistId};
@@ -66,7 +66,7 @@ fn drag_grip(color: Hsla) -> AnyElement {
 
 /// What stands at the left of each row in the current list.
 #[derive(Clone, Copy, PartialEq)]
-enum Picture {
+pub(crate) enum Picture {
     /// A podcast or a Spotify list: every row would show the same cover,
     /// which is already in the header.
     None,
@@ -88,7 +88,7 @@ impl Lytt {
         }
     }
 
-    fn row_picture(
+    pub(crate) fn row_picture(
         &self,
         episode: &Episode,
         style: Picture,
@@ -137,6 +137,9 @@ impl Lytt {
             return div().h(px(ROW_HEIGHT)).into_any_element();
         };
         let theme = cx.theme();
+        if matches!(self.selection, Selection::Library | Selection::Queue) {
+            return self.track_row(episode, cx);
+        }
         let with_show = !matches!(self.selection, Selection::Feed(_));
         // Something that is on the phone and nowhere else is "done".
         let settled = episode.state == EpisodeState::Available && episode.on_device();
@@ -302,6 +305,10 @@ impl Lytt {
                             .child(drag_grip(grip_color)),
                     )
             })
+            .when(
+                episode.local_path.is_some() || episode.on_device() || episode.library.stored,
+                |row| row.child(self.play_button(episode, cx)),
+            )
             .child(main)
             .child(
                 h_flex()
@@ -314,7 +321,11 @@ impl Lytt {
             .into_any_element()
     }
 
-    fn row_playlist_controls(&self, episode: &Episode, cx: &Context<Self>) -> AnyElement {
+    pub(crate) fn row_playlist_controls(
+        &self,
+        episode: &Episode,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let key = episode.id as u64;
         let ep_id = episode.id;
         let button = if let Selection::Playlist(pid) = self.selection {
@@ -322,7 +333,7 @@ impl Lytt {
                 .ghost()
                 .small()
                 .icon(crate::icons::icon(crate::icons::LyttIcon::X))
-                .tooltip("Remove from playlist (keeps audio on phone)")
+                .tooltip("Remove from playlist (keeps the audio)")
                 .on_click(cx.listener(move |this, _, _, _| {
                     this.engine.remove_from_playlist(pid, ep_id);
                 }))
@@ -364,9 +375,8 @@ impl Lytt {
         let theme = cx.theme();
         let id = episode.id;
         let key = id as u64;
-        let connected = self.phone_connected();
+
         let muted = theme.muted_foreground;
-        let phone = format::device_name(&self.device);
 
         let label = |text: &'static str| div().text_xs().text_color(muted).child(text);
         let cancel = Button::new(("cancel", key))
@@ -470,157 +480,48 @@ impl Lytt {
             return (Some(status), Some(action));
         }
 
-        // On the phone (as far as is known while it is unplugged).
-        if episode.on_device() {
-            if episode.remove_pending {
-                let status = status_row()
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .items_center()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(crate::icons::icon(crate::icons::LyttIcon::Clock).size_3p5())
-                            .child("Will be removed"),
-                    )
-                    .child(
-                        Button::new(("keep", key))
-                            .small()
-                            .label("Keep")
-                            .tooltip("Leave it on the phone after all")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.engine.keep_on_device(id);
-                                cx.notify();
-                            })),
-                    )
-                    .into_any_element();
-                return (Some(status), None);
-            }
+        if episode.local_path.is_some() {
             let title = episode.title.clone();
-            let engine = self.engine.clone();
-            let note = if connected {
-                "It is deleted from the phone now."
-            } else {
-                "The phone isn't connected, so it is deleted the next time it is."
-            };
-            let playback_badge: Option<AnyElement> = if episode.listened {
-                Some(
-                    div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(theme.radius)
-                        .bg(theme.muted)
-                        .border_1()
-                        .border_color(theme.border)
-                        .text_xs()
-                        .text_color(muted)
-                        .child("Listened")
-                        .into_any_element(),
-                )
-            } else if episode.in_progress() {
-                Some(
-                    div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(theme.radius)
-                        .bg(theme.link.opacity(0.12))
-                        .text_xs()
-                        .text_color(theme.link)
-                        .child("In progress")
-                        .into_any_element(),
-                )
-            } else {
-                None
-            };
-            let status = status_row()
-                .children(playback_badge)
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .text_xs()
-                        .text_color(theme.link)
-                        .child(crate::icons::icon(crate::icons::LyttIcon::Check).size_3p5())
-                        .child(format!("On {phone}")),
-                )
-                .into_any_element();
-            let action = Button::new(("remove", key))
+            let give_up = Button::new(("remove-here", key))
                 .ghost()
                 .small()
                 .icon(crate::icons::icon(crate::icons::LyttIcon::Trash))
-                .tooltip(format!("Remove from the {phone}"))
-                .on_click(cx.listener(move |_, _, window, cx| {
-                    let engine = engine.clone();
-                    confirm(
-                        window,
-                        cx,
-                        "Remove from the phone?",
-                        title.clone(),
-                        note,
-                        "Remove",
-                        move |_, _| engine.remove_from_device(id),
-                    );
+                .tooltip("Remove download from this computer")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let engine=this.engine.clone();
+                    confirm(window,cx,"Remove this download?",title.clone(),
+                        "This deletes the audio file from your library folder. It may be the last copy. Other devices and Heim keep their copies.",
+                        "Remove", move |_,_|engine.delete_local(id));
                 }))
                 .into_any_element();
-            return (Some(status), Some(action));
+            return (
+                Some(label("On this device").into_any_element()),
+                Some(give_up),
+            );
         }
-
-        // Fetched and not on the phone yet: on its way.
-        if episode.state == EpisodeState::Downloaded {
-            let give_up = Button::new(("give-up", key))
+        if episode.on_device() || episode.library.stored || episode.library.audio_id.is_some() {
+            let ready = self.player.catalog.availability(episode).can_download();
+            let item = episode.clone();
+            let action = Button::new(("download-copy", key))
                 .ghost()
                 .small()
-                .icon(crate::icons::icon(crate::icons::LyttIcon::X))
-                .tooltip("Don't send this one")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.engine.delete_local(id);
-                    cx.notify();
-                }))
-                .into_any_element();
-            if self.transfer.active && self.transfer.current == Some(id) {
-                return (
-                    Some(
-                        status_row()
-                            .child(Spinner::new().small())
-                            .child(label("Sending"))
-                            .into_any_element(),
-                    ),
-                    None,
-                );
-            }
-            if connected && !self.settings.auto_send && !self.transfer.active {
-                let send =
-                    Button::new(("send", key))
-                        .small()
-                        .icon(crate::icons::icon(crate::icons::LyttIcon::Send))
-                        .label("Send")
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.engine.send_to_device(Some(vec![id]))
-                        }))
-                        .into_any_element();
-                return (Some(send), Some(give_up));
-            }
-            let waiting = h_flex()
-                .gap_1p5()
-                .items_center()
-                .text_xs()
-                .text_color(muted)
-                .child(crate::icons::icon(crate::icons::LyttIcon::Clock).size_3p5())
-                .child(if connected {
-                    "Next to send".to_string()
-                } else {
-                    format!("Waiting for {phone}")
-                })
-                .into_any_element();
-            return (Some(waiting), Some(give_up));
+                .icon(crate::icons::icon(crate::icons::LyttIcon::ArrowDownToLine))
+                .disabled(!ready || self.downloading.contains(&id))
+                .tooltip("Download for offline")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.save_offline(item.clone(), window, cx)
+                }));
+            return (
+                Some(label(if ready { "In library" } else { "Offline" }).into_any_element()),
+                Some(action.into_any_element()),
+            );
         }
-
         // Not taken yet.
         let take = Button::new(("take", key))
             .ghost()
             .small()
             .icon(crate::icons::icon(crate::icons::LyttIcon::ArrowDownToLine))
-            .tooltip(format!("Put on the {phone}"))
+            .tooltip("Download to library")
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.engine.download(id);
                 cx.notify();

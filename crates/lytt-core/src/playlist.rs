@@ -75,6 +75,7 @@ mod tests {
 
     fn ep(id: i64, title: &str, artist: Option<&str>, path: Option<&str>) -> Episode {
         Episode {
+            library: Default::default(),
             id,
             feed_id: None,
             show: "Show".into(),

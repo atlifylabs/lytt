@@ -1,0 +1,700 @@
+//! The library is the listening surface. Discovery is a separate desktop view.
+use crate::{
+    app::{Lytt, ROW_HEIGHT, Selection},
+    icons::{LyttIcon as I, icon},
+    row::Picture,
+};
+use atlify_heim::files::Source;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::Input,
+    notification::{Notification, NotificationType},
+    slider::Slider,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use lytt_core::{Episode, EpisodeId};
+use rand::seq::SliceRandom;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Filter {
+    All,
+    Offline,
+    Liked,
+    Recent,
+}
+
+fn time(ms: u64) -> String {
+    let seconds = ms / 1000;
+    if seconds < 3600 {
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    } else {
+        format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    }
+}
+
+impl Lytt {
+    pub fn library_items(&self) -> Vec<Episode> {
+        let mut rows = self.engine.library_store().library().unwrap_or_default();
+        if self.selection == Selection::Queue {
+            let mut by_id: HashMap<_, _> = rows.into_iter().map(|e| (e.id, e)).collect();
+            return self
+                .player
+                .queue
+                .iter()
+                .filter_map(|id| by_id.remove(id))
+                .collect();
+        }
+        let played = |e: &Episode| e.library.played_ms.max(e.library.phone_update_ms);
+        rows.retain(|e| {
+            let matches = match self.filter {
+                Filter::All => true,
+                Filter::Liked => e.library.liked,
+                Filter::Offline => e.local_path.as_ref().is_some_and(|p| p.is_file()),
+                Filter::Recent => played(e) > 0,
+            };
+            matches
+                && (self.query.is_empty()
+                    || [e.title.as_str(), e.by(), e.show.as_str()]
+                        .iter()
+                        .any(|s| s.to_lowercase().contains(&self.query)))
+        });
+        if self.filter == Filter::Recent {
+            rows.sort_by_key(|e| std::cmp::Reverse(played(e)));
+        }
+        rows
+    }
+
+    fn import_audio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Import audio".into()),
+        });
+        let engine = self.engine.clone();
+        self.imports = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let paths = paths
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .unwrap_or_default();
+            let total = paths.len();
+            let count = cx
+                .background_executor()
+                .spawn(async move {
+                    let root = engine.settings().library_dir;
+                    paths
+                        .iter()
+                        .filter_map(|path| engine.library_store().import_track(&root, path).ok())
+                        .inspect(|id| {
+                            let _ = engine.library_store().cache_cover(engine.data_dir(), *id);
+                        })
+                        .count()
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.imports = false;
+                if total > 0 {
+                    this.filter = Filter::All;
+                    this.search.update(cx, |v, cx| v.set_value("", window, cx));
+                    this.query.clear();
+                    this.reload_episodes();
+                    let (title, kind) = if total == count {
+                        (
+                            format!("Added to Library · {count}"),
+                            NotificationType::Success,
+                        )
+                    } else {
+                        (
+                            format!("Added {count} of {total}. Check file formats and free space."),
+                            NotificationType::Warning,
+                        )
+                    };
+                    window
+                        .push_notification(Notification::new().message(title).with_type(kind), cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn save_offline(&mut self, e: Episode, window: &mut Window, cx: &mut Context<Self>) {
+        let id = e.id;
+        if !self.downloading.insert(id) {
+            return;
+        }
+        cx.notify();
+        let catalog = self.player.catalog.clone();
+        cx.spawn_in(window,async move|this,cx|{
+            let success=cx.background_executor().spawn(async move{catalog.download(&e).is_ok()}).await;
+            let _=this.update_in(cx,|this,window,cx|{
+                this.downloading.remove(&id);
+                if !success{
+                    window.push_notification(Notification::new().message("Couldn’t save the track. Check the source and free space, then try again.").with_type(NotificationType::Error),cx);
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn play_list(&mut self, start: Option<EpisodeId>, shuffle: bool, cx: &mut Context<Self>) {
+        let mut ids: Vec<_> = self
+            .episodes
+            .iter()
+            .filter(|e| e.local_path.is_some() || e.on_device() || e.library.stored)
+            .map(|e| e.id)
+            .collect();
+        if shuffle {
+            ids.shuffle(&mut rand::rng())
+        }
+        let first = start.or_else(|| {
+            ids.iter().copied().find(|id| {
+                self.engine
+                    .episode(*id)
+                    .is_some_and(|e| self.player.catalog.availability(&e).preferred().is_some())
+            })
+        });
+        if let Some(id) = first {
+            if self.selection == Selection::Queue && !shuffle {
+                self.player.start(id)
+            } else {
+                self.player.replace(ids, id);
+            }
+            if self.selection == Selection::Queue {
+                self.reload_episodes()
+            }
+        }
+        cx.notify()
+    }
+    pub fn play_all(&self, shuffle: bool, cx: &Context<Self>) -> AnyElement {
+        let btn = if shuffle {
+            Button::new("shuffle-list")
+                .ghost()
+                .icon(icon(I::Shuffle))
+                .tooltip("Shuffle and play")
+        } else {
+            Button::new("play-list")
+                .primary()
+                .icon(icon(I::Play))
+                .label("Play")
+        };
+        btn.small()
+            .disabled(self.episodes.is_empty())
+            .on_click(cx.listener(move |this, _, _, cx| this.play_list(None, shuffle, cx)))
+            .into_any_element()
+    }
+    pub fn play_button(&self, e: &Episode, cx: &Context<Self>) -> AnyElement {
+        let id = e.id;
+        let current = self.player.id() == Some(id);
+        let pause = current && !self.player.view.paused && !self.player.view.error;
+        let ready = current || self.player.catalog.availability(e).preferred().is_some();
+        let title = if !ready {
+            "Reconnect the source to play"
+        } else if pause {
+            "Pause"
+        } else {
+            "Play"
+        };
+        let button = Button::new(("play-track", id as u64))
+            .small()
+            .icon(icon(if pause { I::Pause } else { I::Play }))
+            .tooltip(title);
+        (if current {
+            button.primary()
+        } else {
+            button.ghost()
+        })
+        .disabled(!ready)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if current {
+                this.player.toggle();
+                cx.notify()
+            } else {
+                this.play_list(Some(id), false, cx)
+            }
+        }))
+        .into_any_element()
+    }
+    pub fn library_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let queue = self.selection == Selection::Queue;
+        let mut actions = vec![];
+        if !queue {
+            actions.push(
+                Button::new("import")
+                    .small()
+                    .ghost()
+                    .disabled(self.imports)
+                    .icon(icon(I::FolderOpen))
+                    .label(if self.imports {
+                        "Importing…"
+                    } else {
+                        "Import files"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.import_audio(window, cx)))
+                    .into_any_element(),
+            );
+        }
+        if !self.episodes.is_empty() {
+            actions.push(self.play_all(true, cx));
+            actions.push(self.play_all(false, cx));
+        }
+        let title = if queue { "Queue" } else { "Library" };
+        let subtitle = if self.episodes.is_empty() {
+            if queue {
+                "Your listening order".into()
+            } else {
+                "Your music and podcasts".into()
+            }
+        } else {
+            let secs: u64 = self
+                .episodes
+                .iter()
+                .filter_map(|e| e.duration_secs.map(u64::from))
+                .sum();
+            let mut s = crate::format::count(self.episodes.len(), "track", "tracks");
+            if secs >= 60 {
+                s.push_str(&format!("  ·  {} min", secs / 60))
+            }
+            s
+        };
+        let mut page = v_flex()
+            .size_full()
+            .child(self.plain_header(title, subtitle, actions, cx));
+        if !queue {
+            let (busy, failed) = self.download_counts;
+            if busy + failed > 0 {
+                let text = match (busy, failed) {
+                    (0, n) => format!("{n} failed · Review downloads"),
+                    (n, 0) => format!("Downloading {n} · View progress"),
+                    (n, m) => format!("Downloading {n} · {m} failed · Review downloads"),
+                };
+                page = page.child(
+                    h_flex().px_6().pt_2().child(
+                        Button::new("show-transfers")
+                            .small()
+                            .ghost()
+                            .label(text)
+                            .icon(icon(if failed > 0 {
+                                I::CircleAlert
+                            } else {
+                                I::ArrowDownToLine
+                            }))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.select(Selection::Phone, cx)),
+                            ),
+                    ),
+                );
+            }
+            let mut filters = h_flex().px_6().py_3().gap_1();
+            for (name, filter) in [
+                ("All", Filter::All),
+                ("Offline", Filter::Offline),
+                ("Liked", Filter::Liked),
+                ("Recent", Filter::Recent),
+            ] {
+                let btn = Button::new(name).small().label(name);
+                filters = filters.child(
+                    (if self.filter == filter {
+                        btn.primary()
+                    } else {
+                        btn.ghost()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.filter = filter;
+                        this.list_scroll = gpui_kit::component::VirtualListScrollHandle::new();
+                        this.reload_episodes();
+                        cx.notify()
+                    })),
+                );
+            }
+            page = page.child(
+                filters.child(div().flex_1()).child(
+                    div()
+                        .w(px(190.))
+                        .child(Input::new(&self.search).small().cleanable(true)),
+                ),
+            );
+        }
+        if self.episodes.is_empty() {
+            let hint = if queue {
+                "Play a track or use Add to queue to line up music."
+            } else if !self.query.is_empty() || self.filter != Filter::All {
+                "No matching tracks. Try All or clear your search."
+            } else {
+                "Import audio files from this computer, connect your player, or download a track from Discover."
+            };
+            page =
+                page.child(self.empty_note(if queue { I::Queue } else { I::Headphones }, hint, cx));
+        } else {
+            page = page.child(self.episode_list(cx));
+        }
+        page.into_any_element()
+    }
+
+    pub fn track_row(&self, e: &Episode, cx: &Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let id = e.id;
+        let key = id as u64;
+        let active = self.player.id() == Some(id);
+        let availability = self.player.catalog.availability(e);
+        let (symbol, source) = match availability.preferred() {
+            Some(Source::Local) if e.library.stored => (I::Computer, "Here + Heim"),
+            Some(Source::Local) if e.on_device() => (I::Computer, "Here + phone"),
+            Some(Source::Local) => (I::Computer, "On this device"),
+            Some(Source::Peer) => (I::Smartphone, "From phone"),
+            Some(Source::Home) => (I::Home, "From Heim"),
+            None if e.library.stored => (I::Home, "Heim offline"),
+            None if e.on_device() => (I::Smartphone, "Phone offline"),
+            None => (I::CircleAlert, "Missing file"),
+        };
+        let liked = e.library.liked;
+        let queued = self.player.queue.contains(&id);
+        let queue = self.selection == Selection::Queue;
+        let busy = self.downloading.contains(&id);
+        let duration = e
+            .duration_secs
+            .map(|v| time(v as u64 * 1000))
+            .unwrap_or_default();
+        let by = if e.by().is_empty() {
+            "Unknown artist"
+        } else {
+            e.by()
+        };
+        let line = if e.resume_ms() > 0 && !active {
+            format!("{}  ·  Resume at {}", by, time(e.resume_ms()))
+        } else {
+            by.to_string()
+        };
+        let right = h_flex()
+            .flex_none()
+            .gap_1()
+            .child(
+                h_flex()
+                    .w(px(116.))
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(t.muted_foreground)
+                    .child(icon(symbol).size_4())
+                    .child(source),
+            )
+            .child(
+                div()
+                    .w(px(48.))
+                    .text_right()
+                    .text_xs()
+                    .text_color(t.muted_foreground)
+                    .child(duration),
+            )
+            .child(
+                div()
+                    .w(px(32.))
+                    .ml_1()
+                    .when(availability.can_download(), |row| {
+                        let item = e.clone();
+                        row.child(
+                            Button::new(("save", key))
+                                .small()
+                                .ghost()
+                                .icon(icon(if busy { I::Clock } else { I::ArrowDownToLine }))
+                                .disabled(busy)
+                                .tooltip(if busy {
+                                    "Saving…"
+                                } else {
+                                    "Download for offline"
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.save_offline(item.clone(), window, cx)
+                                })),
+                        )
+                    })
+                    .when(availability.local && (e.library.stored || availability.peer_online), |row| {
+                        let title = e.title.clone();
+                        row.child(Button::new(("offline", key)).small().ghost().icon(icon(I::Check))
+                            .tooltip("Downloaded · Remove from this computer")
+                            .on_click(cx.listener(move |this,_,window,cx| {
+                                let engine=this.engine.clone();
+                                crate::dialogs::confirm(window,cx,"Remove download?", title.clone(),
+                                    "Remove this computer’s copy? The track stays in your library. You’ll need the other device to play it.",
+                                    "Remove",move|_,_|engine.delete_local(id));
+                            })))
+                    }),
+            )
+            .child(
+                Button::new(("like", key))
+                    .small()
+                    .ghost()
+                    .icon(icon(if liked { I::Liked } else { I::Heart }))
+                    .tooltip(if liked {
+                        "Remove from Liked"
+                    } else {
+                        "Like on this device"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.engine.library_store().set_liked(id, !liked).is_ok() {
+                            this.reload_episodes();
+                            cx.notify()
+                        }
+                    })),
+            )
+            .child(
+                Button::new(("enqueue", key))
+                    .small()
+                    .ghost()
+                    .icon(icon(if queue {
+                        I::Minus
+                    } else if queued {
+                        I::Queue
+                    } else {
+                        I::AddQueue
+                    }))
+                    .tooltip(if queue {
+                        "Remove from queue"
+                    } else if queued {
+                        "View queue"
+                    } else {
+                        "Add to queue"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if queue {
+                            this.player.remove(id);
+                            this.reload_episodes()
+                        } else if queued {
+                            this.select(Selection::Queue, cx)
+                        } else {
+                            this.player.enqueue(id)
+                        }
+                        cx.notify()
+                    })),
+            )
+            .child(self.row_playlist_controls(e, cx));
+        h_flex()
+            .id(("track", key))
+            .h(px(ROW_HEIGHT))
+            .w_full()
+            .px_5()
+            .gap_2()
+            .when(active, |row| row.bg(t.list_active))
+            .hover(|s| s.bg(t.list_hover))
+            .child(self.play_button(e, cx))
+            .children(self.row_picture(e, Picture::Square, cx))
+            .child(
+                v_flex()
+                    .id(("title", key))
+                    .gap_0p5()
+                    .ml_1()
+                    .flex_1()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .text_sm()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(e.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .truncate()
+                            .text_color(t.muted_foreground)
+                            .child(line),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if active {
+                            this.player.toggle();
+                            cx.notify()
+                        } else if availability.preferred().is_some() {
+                            this.play_list(Some(id), false, cx)
+                        }
+                    })),
+            )
+            .child(right)
+            .into_any_element()
+    }
+
+    pub fn now_playing(&self, cx: &Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let current = self.player.current.as_ref();
+        let view = &self.player.view;
+        let pause = current.is_some() && !view.paused && !view.error;
+        let ready = current.is_some() || !self.player.queue.is_empty();
+        let status = if view.error {
+            "Playback stopped · Retry"
+        } else if current.is_none() {
+            "Choose a track"
+        } else if view.paused {
+            "Paused"
+        } else if view.buffering {
+            "Loading…"
+        } else {
+            match view.source {
+                Some(Source::Home) => "Streaming from Heim",
+                Some(Source::Peer) => "Streaming from phone",
+                _ => "Playing offline",
+            }
+        };
+        let title = current
+            .map(|e| e.title.clone())
+            .unwrap_or_else(|| "Lytt".to_string());
+        let repeat = Button::new("repeat")
+            .small()
+            .icon(icon(I::Repeat))
+            .tooltip(if self.player.repeat {
+                "Turn off repeat"
+            } else {
+                "Repeat queue"
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.player.repeat = !this.player.repeat;
+                cx.notify()
+            }));
+        let controls = h_flex()
+            .justify_center()
+            .gap_2()
+            .child(
+                Button::new("previous")
+                    .ghost()
+                    .small()
+                    .icon(icon(I::Previous))
+                    .tooltip("Previous track")
+                    .disabled(!ready)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.player.view.pos > 3000
+                            || this.player.id() == this.player.queue.first().copied()
+                        {
+                            this.player.seek(0)
+                        } else {
+                            this.player.step(-1, false)
+                        }
+                        cx.notify()
+                    })),
+            )
+            .child(
+                Button::new("play-pause")
+                    .primary()
+                    .rounded_full()
+                    .disabled(!ready)
+                    .icon(icon(if pause { I::Pause } else { I::Play }))
+                    .tooltip(if pause { "Pause" } else { "Play" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.player.toggle();
+                        cx.notify()
+                    })),
+            )
+            .child(
+                Button::new("next")
+                    .ghost()
+                    .small()
+                    .icon(icon(I::Next))
+                    .tooltip("Next track")
+                    .disabled(!ready)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.player.step(1, false);
+                        cx.notify()
+                    })),
+            );
+        let seek = h_flex()
+            .gap_2()
+            .w_full()
+            .text_xs()
+            .text_color(t.muted_foreground)
+            .child(time(view.pos))
+            .child(
+                div().flex_1().min_w_0().child(
+                    Slider::new(&self.seek)
+                        .horizontal()
+                        .accessibility_label("Playback position")
+                        .disabled(view.total == 0 || view.error),
+                ),
+            )
+            .child(time(view.total));
+        h_flex()
+            .flex_none()
+            .px_5()
+            .gap_5()
+            .h(px(84.))
+            .border_t_1()
+            .border_color(t.border)
+            .bg(t.popover)
+            .child(
+                h_flex()
+                    .w(px(222.))
+                    .gap_3()
+                    .children(current.and_then(|e| self.row_picture(e, Picture::Square, cx)))
+                    .when(current.is_none(), |r| r.child(icon(I::Headphones).size_6()))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.muted_foreground)
+                                    .truncate()
+                                    .child(status),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1()
+                    .child(controls)
+                    .child(seek),
+            )
+            .child(
+                h_flex()
+                    .w(px(222.))
+                    .gap_2()
+                    .justify_end()
+                    .child(if self.player.repeat {
+                        repeat.primary()
+                    } else {
+                        repeat.ghost()
+                    })
+                    .child(
+                        Button::new("show-queue")
+                            .ghost()
+                            .small()
+                            .icon(icon(I::Queue))
+                            .tooltip("View queue")
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.select(Selection::Queue, cx)),
+                            ),
+                    )
+                    .child(icon(I::Volume).size_4())
+                    .child(
+                        div().w(px(96.)).child(
+                            Slider::new(&self.volume)
+                                .horizontal()
+                                .accessibility_label("Volume"),
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
+}

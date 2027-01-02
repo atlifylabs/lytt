@@ -2,11 +2,8 @@
 //! return immediately) and listens for [`Event`]s; all slow work happens on
 //! the engine's own threads.
 //!
-//! The phone is where audio is meant to end up. A download is fetched to
-//! this computer, sent on as soon as the phone is connected, and (unless the
-//! user asked to keep copies) removed here once it has arrived. What is on
-//! the phone is remembered while it is unplugged and checked against the
-//! phone itself each time it is plugged in.
+//! Downloads stay in the library by default. Phone transfer, discovery and
+//! home backup are independent. Existing transfer preferences are retained.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -50,9 +47,9 @@ const WIFI_RETRY: Duration = Duration::from_secs(20);
 const WIFI_ADDRESS: &str = "wifi_address";
 /// Key under which Lytt remembers the `.m3u8` filenames it manages on the phone.
 const MANAGED_PLAYLISTS: &str = "managed_playlists";
-/// Playback progress and listened snapshot mirrored by Kompakt Music.
+/// Playback progress and listened snapshot mirrored by Lytt on Android.
 const PLAYBACK_STATE_REMOTE: &str = "/storage/emulated/0/Music/.kompakt-music-state.json";
-/// Publication/upload dates pushed by Lytt so Kompakt Music shows real release dates
+/// Publication/upload dates pushed by Lytt so Lytt on Android shows real release dates
 /// even for previously synced audio files.
 const FERRY_METADATA_REMOTE: &str = "/storage/emulated/0/Music/.ferry-metadata.json";
 const AUTO_REFRESH: Duration = Duration::from_secs(30 * 60);
@@ -339,6 +336,11 @@ impl Engine {
         store.reset_interrupted()?;
 
         let mut settings = store.load_settings()?.unwrap_or_default();
+        if peer_transport.is_some() {
+            // Migrate earlier desktop transfer preferences to per-device downloads.
+            settings.auto_send = false;
+            settings.keep_local_copy = true;
+        }
         if settings.library_dir.as_os_str().is_empty() {
             settings.library_dir = paths.default_library.clone();
         }
@@ -422,6 +424,14 @@ impl Engine {
     }
 
     // ---- reading state (fast, safe to call from the UI thread) ----------
+
+    pub fn library_store(&self) -> &Store {
+        &self.inner.store
+    }
+
+    pub fn library_changed(&self) {
+        self.inner.emit(Event::EpisodesChanged);
+    }
 
     pub fn feeds(&self) -> Vec<Feed> {
         self.inner.logged(self.inner.store.feeds())
@@ -675,10 +685,13 @@ impl Engine {
             self.sync_playlists();
             return;
         }
-        if episode.state == EpisodeState::Downloaded
-            && episode.local_path.as_deref().is_some_and(Path::is_file)
-        {
-            // Already here; all that is left is the trip to the phone.
+        if episode.local_path.as_deref().is_some_and(Path::is_file) {
+            // An explicit request can requeue a retained copy without fetching
+            // it again. Simply reconnecting the phone never does this.
+            if episode.state != EpisodeState::Downloaded {
+                let _ = inner.store.set_state(id, EpisodeState::Downloaded, None);
+                inner.emit(Event::EpisodeChanged(id));
+            }
             inner.auto_send();
             return;
         }
@@ -770,7 +783,7 @@ impl Engine {
         }
     }
 
-    /// Create a Kompakt playlist from a subscribed Spotify/YouTube playlist
+    /// Create a playlist from a subscribed Spotify/YouTube playlist
     /// feed and add all of its tracks.
     pub fn create_playlist_from_feed(&self, feed_id: FeedId) -> Option<PlaylistId> {
         let feed = self.inner.logged(self.inner.store.feed(feed_id))?;
@@ -798,7 +811,11 @@ impl Engine {
     pub fn download_playlist(&self, playlist_id: PlaylistId) {
         let episodes = self.playlist_episodes(playlist_id);
         for ep in episodes {
-            if !ep.on_device() && !ep.state.is_busy() {
+            if !ep.on_device()
+                && !ep.state.is_busy()
+                && !ep.library.stored
+                && ep.local_path.is_none()
+            {
                 self.download(ep.id);
             }
         }
@@ -806,6 +823,9 @@ impl Engine {
 
     /// Push updated `.m3u8` playlist files to the connected phone, if any.
     pub fn sync_playlists(&self) {
+        if self.inner.peer_transport.is_some() {
+            return;
+        }
         self.spawn(|inner| {
             if let Ok((adb, info)) = inner.connected() {
                 let _device = lock(&inner.device_work);
@@ -1156,7 +1176,10 @@ impl Inner {
             .join(format!("{}.part", episode.id));
         let _ = std::fs::remove_file(part);
         // A one-off download that is nowhere any more has no reason to stay.
-        let result = if episode.feed_id.is_none() && episode.device_path.is_none() {
+        let result = if episode.feed_id.is_none()
+            && episode.device_path.is_none()
+            && !episode.library.stored
+        {
             self.store.delete_episode(episode.id)
         } else {
             self.store.clear_local(episode.id)
@@ -2286,6 +2309,10 @@ impl Inner {
         let settings = self.settings();
         let mut changed = false;
         for episode in self.logged(self.store.with_local_or_device()) {
+            // A detached local copy has left the phone transfer queue.
+            if episode.state != EpisodeState::Downloaded {
+                continue;
+            }
             let Some(local) = episode.local_path.clone().filter(|path| path.is_file()) else {
                 continue;
             };
@@ -2432,7 +2459,7 @@ impl Inner {
             DeviceStatus::Unauthorized => {
                 bail!("Unlock the phone and tap Allow on the USB debugging prompt.")
             }
-            _ => bail!("Connect your Kompakt first."),
+            _ => bail!("Connect your phone first."),
         }
     }
 
@@ -2663,7 +2690,14 @@ impl Inner {
         let mut synced = false;
         if let Ok((adb, info)) = self.connected() {
             let _device = lock(&self.device_work);
-            if !adb.storage_ready(&info.serial) {
+            if self.peer_transport.is_some() {
+                // Catalog replication owns membership. Never move, delete or
+                // push files on a paired phone while reconciling the library.
+                *lock(&self.synced_serial) = Some(info.serial.clone());
+                if self.sync_playback_states_from_device(&adb, &info) {
+                    self.emit(Event::EpisodesChanged);
+                }
+            } else if !adb.storage_ready(&info.serial) {
                 if !self.logged_storage_unready.swap(true, Ordering::SeqCst) {
                     log::info!(
                         "the phone's storage is not ready yet (locked or still starting); \
@@ -2840,6 +2874,13 @@ impl Inner {
                         adb.file_size(&info.serial, path).is_some()
                     };
                     if !present {
+                        // Unlinking a phone copy must not remove a kept desktop track.
+                        if (settings.keep_local_copy || episode.library.pinned)
+                            && episode.local_path.as_deref().is_some_and(Path::is_file)
+                        {
+                            self.store.detach_phone(episode.id)?;
+                            continue;
+                        }
                         // It was deleted on the phone, which is the user
                         // saying they are done with it. Don't send it again:
                         // let go of a copy here too (a kept copy stays in
@@ -2854,6 +2895,7 @@ impl Inner {
                         gone.state = EpisodeState::Available;
                         self.forget_on_device(&gone)?;
                     } else if !settings.keep_local_copy
+                        && !episode.library.pinned
                         && let Some(local) = &episode.local_path
                     {
                         // The phone has it, and copies are not wanted here
@@ -2956,8 +2998,8 @@ impl Inner {
         };
 
         let eligible = |episode: &Episode, adopted: &HashSet<EpisodeId>| {
+            // A kept desktop copy may have been copied back by hand.
             episode.device_path.is_none()
-                && episode.local_path.is_none()
                 && matches!(
                     episode.state,
                     EpisodeState::Available | EpisodeState::Failed
@@ -3066,7 +3108,13 @@ impl Inner {
     /// Record that an episode is no longer on the phone. A one-off that is
     /// not on this computer either has nowhere left to be, and is dropped.
     fn forget_on_device(&self, episode: &Episode) -> Result<()> {
-        if episode.feed_id.is_none() && episode.state != EpisodeState::Downloaded {
+        if episode.local_path.as_deref().is_some_and(Path::is_file) {
+            // An explicit removal must survive the next automatic send.
+            self.store.detach_phone(episode.id)
+        } else if episode.feed_id.is_none()
+            && episode.state != EpisodeState::Downloaded
+            && !episode.library.stored
+        {
             self.store.delete_episode(episode.id)
         } else {
             self.store.set_device_path(episode.id, None)
@@ -3084,6 +3132,7 @@ impl Inner {
         self.store.set_device_path(episode.id, Some(remote))?;
         self.store.clear_device_stale(episode.id)?;
         if !settings.keep_local_copy
+            && !episode.library.pinned
             && let Some(local) = &episode.local_path
         {
             self.remove_local_file(local);
@@ -3100,9 +3149,9 @@ impl Inner {
         let never = AtomicBool::new(false);
         let scratch = self.work_dir(&settings).join(".incoming");
         for episode in self.logged(self.store.with_local_or_device()) {
-            // Files that are also here are handled by `rename_local_files`
-            // and re-sent.
-            if episode.local_path.is_some() {
+            // A retained copy can have a different name from a manually
+            // re-added phone copy. Only skip tracks managed by the send queue.
+            if episode.state == EpisodeState::Downloaded && episode.local_path.is_some() {
                 continue;
             }
             let Some(old) = episode.device_path.clone() else {
@@ -3227,7 +3276,7 @@ impl Inner {
         // (episode, local file, size, destination)
         let jobs: Vec<(Episode, PathBuf, u64, String)> = candidates
             .into_iter()
-            .filter(|e| e.state == EpisodeState::Downloaded && e.device_path.is_none())
+            .filter(|e| !e.state.is_busy() && e.local_path.is_some() && e.device_path.is_none())
             .filter_map(|episode| {
                 let local = episode.local_path.clone()?;
                 let size = std::fs::metadata(&local).ok()?.len();
@@ -3239,7 +3288,7 @@ impl Inner {
             if !quiet {
                 self.notice(
                     NoticeKind::Info,
-                    "Everything is already on your Kompakt.".to_string(),
+                    "Everything is already on your phone.".to_string(),
                 );
             }
             return;
@@ -3354,7 +3403,7 @@ impl Inner {
         if let Some(reason) = failure {
             self.notice(
                 NoticeKind::Error,
-                format!("Sent {sent} of {count} to your Kompakt. {reason}"),
+                format!("Sent {sent} of {count} to your phone. {reason}"),
             );
         } else if cancelled {
             self.notice(
@@ -3364,7 +3413,7 @@ impl Inner {
         } else if !quiet {
             self.notice(
                 NoticeKind::Success,
-                format!("{} sent to your Kompakt.", plural(sent, "item", "items")),
+                format!("{} sent to your phone.", plural(sent, "item", "items")),
             );
         }
     }
@@ -3446,7 +3495,7 @@ impl Inner {
         }
     }
 
-    /// Read listened flags and playback positions mirrored by Kompakt Music.
+    /// Read listened flags and playback positions mirrored by Lytt on Android.
     /// Returns `true` if the snapshot changed and was newly applied.
     fn sync_playback_states_from_device(&self, adb: &Adb, info: &DeviceInfo) -> bool {
         let Some(raw) = adb.read_text(&info.serial, PLAYBACK_STATE_REMOTE) else {
@@ -3473,7 +3522,7 @@ impl Inner {
     }
 
     /// Push publication/upload timestamps for on-device episodes to
-    /// `/storage/emulated/0/Music/.ferry-metadata.json` so Kompakt Music can display
+    /// `/storage/emulated/0/Music/.ferry-metadata.json` so Lytt on Android can display
     /// accurate release dates even for files downloaded before ID3 date tagging.
     fn sync_metadata_to_device(&self, adb: &Adb, info: &DeviceInfo) {
         let mut map = serde_json::Map::new();
@@ -3531,7 +3580,7 @@ impl Inner {
                 self.emit(Event::EpisodeChanged(id));
                 self.notice(
                     NoticeKind::Info,
-                    "It will be removed the next time the Kompakt is connected.".to_string(),
+                    "It will be removed the next time the phone is connected.".to_string(),
                 );
             }
         }
@@ -3719,6 +3768,7 @@ mod tests {
 
     fn episode(kind: Option<FeedKind>, title: &str, published_at: Option<i64>) -> Episode {
         Episode {
+            library: Default::default(),
             id: 1,
             feed_id: kind.map(|_| 1),
             show: "Show".into(),

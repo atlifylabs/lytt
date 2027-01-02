@@ -3,7 +3,10 @@
 //! Runs identically on desktop (`lytt-desktop`) and Android (`lytt-ffi`), using mutually
 //! authenticated Ed25519 Iroh connections over `/atlify/lytt/sync/1`.
 
+pub mod audio;
 pub mod heim;
+pub mod library;
+pub mod mobile;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,7 +15,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use atlify_identity::{AtlifyTicket, IdentityKeypair, TicketKind, TicketPayload, now_epoch_ms};
-use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::endpoint::{BindError, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, TransportAddr};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use lytt_proto::{
@@ -21,7 +24,7 @@ use lytt_proto::{
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::Mutex as AsyncMutex;
 
 /// Maximum single RPC payload (256 MiB for large podcast/audiobook MP3 transfers).
 const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
@@ -84,7 +87,7 @@ pub struct StorageStats {
     pub total_bytes: Option<u64>,
 }
 
-/// Pluggable storage callback for Android/Kompakt (or desktop) file operations.
+/// Pluggable storage callback for Android/Phone (or desktop) file operations.
 pub trait StorageCallback: Send + Sync + 'static {
     fn on_files_changed(&self, _rel_path: &str) {}
     fn on_connection_changed(&self, _connected_peers: usize) {}
@@ -154,11 +157,22 @@ pub async fn bind_lytt_endpoint(
 ) -> Result<Endpoint> {
     let key = atlify_net::load_or_create_secret_key(key_path)?;
     let mode = relay_mode(local_only, custom_relays);
-    bind_lytt_endpoint_with_mode(key, mode).await
+    bind_lytt_endpoint_with_mode(key, mode, key_path, DEFAULT_LYTT_LAN_PORT).await
 }
 
-async fn bind_lytt_endpoint_with_mode(key: iroh::SecretKey, mode: RelayMode) -> Result<Endpoint> {
-    let fixed_addr: std::net::SocketAddr = ([0, 0, 0, 0], DEFAULT_LYTT_LAN_PORT).into();
+async fn bind_lytt_endpoint_with_mode(
+    key: iroh::SecretKey,
+    mode: RelayMode,
+    key_path: &Path,
+    preferred_port: u16,
+) -> Result<Endpoint> {
+    // Paired players cache direct addresses. Reuse the previous port even
+    // after a conflict, so a restart still works without multicast discovery.
+    let port_file = key_path.with_extension("port");
+    let previous = std::fs::read_to_string(&port_file)
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|p| *p >= 1024);
     let builder = || {
         // Disabling relays alone still leaves N0's public address publisher active.
         if matches!(mode, RelayMode::Disabled) {
@@ -171,16 +185,49 @@ async fn bind_lytt_endpoint_with_mode(key: iroh::SecretKey, mode: RelayMode) -> 
         .alpns(vec![SYNC_ALPN.to_vec()])
         .address_lookup(MdnsAddressLookup::builder())
     };
-    let fixed_builder = builder().clear_ip_transports().bind_addr(fixed_addr);
-    if let Ok(builder) = fixed_builder
-        && let Ok(ep) = builder.bind().await
+    let mut bound = None;
+    'ports: for port in previous
+        .filter(|port| *port != preferred_port)
+        .into_iter()
+        .chain([preferred_port])
     {
-        return Ok(ep);
+        let addr: std::net::SocketAddr = ([0, 0, 0, 0], port).into();
+        // Endpoint::close starts shutdown, but the last clone owns the UDP
+        // socket. Give it a short window to drop on an immediate restart.
+        let mut delays = [20, 60, 160].into_iter();
+        loop {
+            match builder().bind_addr(addr)?.bind().await {
+                Ok(endpoint) => {
+                    bound = Some(endpoint);
+                    break 'ports;
+                }
+                Err(BindError::Sockets { source, .. })
+                    if previous == Some(port) && source.kind() == std::io::ErrorKind::AddrInUse =>
+                {
+                    let Some(ms) = delays.next() else { break };
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                Err(_) => break,
+            }
+        }
     }
-    builder()
-        .bind()
-        .await
-        .context("failed to bind Iroh endpoint")
+    let endpoint = match bound {
+        Some(endpoint) => endpoint,
+        None => builder()
+            .bind()
+            .await
+            .context("failed to bind Iroh endpoint")?,
+    };
+    if let Some(addr) = endpoint
+        .bound_sockets()
+        .into_iter()
+        .find(|addr| addr.is_ipv4())
+        && previous != Some(addr.port())
+        && let Err(err) = std::fs::write(port_file, addr.port().to_string())
+    {
+        log::warn!("could not remember the local sync port: {err}");
+    }
+    Ok(endpoint)
 }
 
 fn dial_target(mut addr: EndpointAddr, direct_only: bool) -> EndpointAddr {
@@ -190,6 +237,11 @@ fn dial_target(mut addr: EndpointAddr, direct_only: bool) -> EndpointAddr {
         addr.addrs.retain(|a| matches!(a, TransportAddr::Ip(_)));
     }
     addr
+}
+
+enum ConnectionEvent {
+    Connected,
+    Heartbeat,
 }
 
 struct LivePeer {
@@ -202,6 +254,8 @@ struct LivePeer {
 }
 
 struct NodeInner {
+    library: RwLock<library::Published>,
+    remote_catalog: Mutex<Option<Arc<library::Snapshot>>>,
     data_dir: PathBuf,
     storage_root: Option<PathBuf>,
     device_name: String,
@@ -217,7 +271,6 @@ struct NodeInner {
     live: Mutex<HashMap<String, LivePeer>>,
     /// Direct socket address hints populated by `pair_with_ticket` or local tests.
     peer_addr_hints: Mutex<HashMap<String, EndpointAddr>>,
-    stop_notify: Notify,
 }
 
 struct InFlightGuard(Arc<NodeInner>);
@@ -296,6 +349,7 @@ impl NodeInner {
 
     fn record_live(
         &self,
+        event: ConnectionEvent,
         endpoint_id: String,
         conn: Connection,
         name: String,
@@ -335,6 +389,13 @@ impl NodeInner {
             let mut live = self.live.lock().unwrap();
             live.retain(|_, lp| lp.conn.close_reason().is_none());
             let prev = live.get(&endpoint_id);
+            // Only the current connection may refresh its heartbeat. A reply
+            // from an older path can arrive after the peer has restarted.
+            if matches!(event, ConnectionEvent::Heartbeat)
+                && prev.is_none_or(|p| p.conn.stable_id() != conn.stable_id())
+            {
+                return;
+            }
             let merged_free = free_bytes.or_else(|| prev.and_then(|p| p.free_bytes));
             let merged_total = total_bytes.or_else(|| prev.and_then(|p| p.total_bytes));
             let merged_name = if name.trim().is_empty() {
@@ -452,6 +513,8 @@ impl LyttSyncNode {
 
         Ok(Self {
             inner: Arc::new(NodeInner {
+                library: Default::default(),
+                remote_catalog: Default::default(),
                 data_dir,
                 storage_root,
                 device_name: device_name.into(),
@@ -466,7 +529,6 @@ impl LyttSyncNode {
                 peers: Mutex::new(peers),
                 live: Mutex::new(HashMap::new()),
                 peer_addr_hints: Mutex::new(HashMap::new()),
-                stop_notify: Notify::new(),
             }),
         })
     }
@@ -495,6 +557,7 @@ impl LyttSyncNode {
             changed
         };
         if removed {
+            self.inner.remote_catalog.lock().unwrap().take();
             let mut live = self.inner.live.lock().unwrap();
             if let Some(lp) = live.remove(endpoint_id) {
                 lp.conn.close(0u32.into(), b"revoked");
@@ -526,7 +589,9 @@ impl LyttSyncNode {
             }
         };
         let key = atlify_net::load_or_create_secret_key(&self.inner.key_path())?;
-        let ep = bind_lytt_endpoint_with_mode(key, mode).await?;
+        let ep =
+            bind_lytt_endpoint_with_mode(key, mode, &self.inner.key_path(), DEFAULT_LYTT_LAN_PORT)
+                .await?;
         let peer_count = self.inner.peers.lock().unwrap().len();
         log::info!(
             "lytt-sync started: id={} mode={} paired_peers={}",
@@ -544,15 +609,8 @@ impl LyttSyncNode {
         // Accept loop for incoming pairing and RPC connections.
         let inner_accept = Arc::clone(&self.inner);
         let ep_accept = ep.clone();
-        tokio::spawn(async move {
-            loop {
-                let incoming = tokio::select! {
-                    _ = inner_accept.stop_notify.notified() => break,
-                    inc = ep_accept.accept() => inc,
-                };
-                let Some(incoming) = incoming else {
-                    break;
-                };
+        tokio::spawn(ep_accept.closed().run_until(async move {
+            while let Some(incoming) = ep_accept.accept().await {
                 let inner_conn = Arc::clone(&inner_accept);
                 tokio::spawn(async move {
                     match incoming.await {
@@ -561,12 +619,13 @@ impl LyttSyncNode {
                     }
                 });
             }
-        });
+        }));
 
-        // Background peer maintenance: wait briefly for home relay readiness, then dial paired peers.
+        // Cancel the entire task on close, including relay startup and active
+        // dials. A notification between interval ticks can otherwise be missed.
         let inner_dial = Arc::clone(&self.inner);
         let ep_dial = ep;
-        tokio::spawn(async move {
+        tokio::spawn(ep_dial.closed().run_until(async move {
             if !*inner_dial.direct_only.lock().unwrap() {
                 let _ = tokio::time::timeout(Duration::from_secs(4), ep_dial.online()).await;
                 let relays: Vec<String> =
@@ -576,14 +635,10 @@ impl LyttSyncNode {
             let mut interval = tokio::time::interval(MAINTAIN_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                tokio::select! {
-                    _ = inner_dial.stop_notify.notified() => break,
-                    _ = interval.tick() => {
-                        maintain_peer_connections(&inner_dial, &ep_dial).await;
-                    }
-                }
+                interval.tick().await;
+                maintain_peer_connections(&inner_dial, &ep_dial).await;
             }
-        });
+        }));
     }
 
     /// Restarts the endpoint with a new `direct_only` relay policy.
@@ -606,7 +661,6 @@ impl LyttSyncNode {
     }
 
     async fn stop_locked(&self) {
-        self.inner.stop_notify.notify_waiters();
         let ep = self.inner.endpoint.write().unwrap().take();
         {
             let mut live = self.inner.live.lock().unwrap();
@@ -731,6 +785,7 @@ impl LyttSyncNode {
                         .insert(peer.endpoint_id.clone(), addr);
                 }
                 self.inner.record_live(
+                    ConnectionEvent::Connected,
                     peer.endpoint_id.clone(),
                     conn.clone(),
                     peer.name.clone(),
@@ -787,7 +842,7 @@ impl LyttSyncNode {
         let peer = peers
             .first()
             .cloned()
-            .ok_or_else(|| anyhow!("no Kompakt paired yet"))?;
+            .ok_or_else(|| anyhow!("no Phone paired yet"))?;
         let conn = dial_paired_peer(&self.inner, &ep, &peer).await?;
         let resp = tokio::time::timeout(
             PING_TIMEOUT,
@@ -810,6 +865,7 @@ impl LyttSyncNode {
             _ => (peer.name.clone(), None, None),
         };
         self.inner.record_live(
+            ConnectionEvent::Connected,
             peer.endpoint_id.clone(),
             conn.clone(),
             name,
@@ -1044,6 +1100,7 @@ async fn maintain_peer_connections(inner: &Arc<NodeInner>, ep: &Endpoint) {
                 })) => {
                     inner.touch_peer_seen(&peer.endpoint_id, Some(&device_name));
                     inner.record_live(
+                        ConnectionEvent::Heartbeat,
                         peer.endpoint_id.clone(),
                         conn,
                         device_name,
@@ -1061,7 +1118,10 @@ async fn maintain_peer_connections(inner: &Arc<NodeInner>, ep: &Endpoint) {
                     // before tearing down a live peer session.
                     let should_close = conn.close_reason().is_some() || {
                         let mut live = inner.live.lock().unwrap();
-                        if let Some(lp) = live.get_mut(&peer.endpoint_id) {
+                        if let Some(lp) = live
+                            .get_mut(&peer.endpoint_id)
+                            .filter(|lp| lp.conn.stable_id() == conn.stable_id())
+                        {
                             lp.missed_pings = lp.missed_pings.saturating_add(1);
                             lp.missed_pings >= 2
                         } else {
@@ -1103,6 +1163,7 @@ async fn maintain_peer_connections(inner: &Arc<NodeInner>, ep: &Endpoint) {
                         );
                         inner.touch_peer_seen(&peer.endpoint_id, Some(&device_name));
                         inner.record_live(
+                            ConnectionEvent::Connected,
                             peer.endpoint_id.clone(),
                             conn,
                             device_name,
@@ -1143,17 +1204,17 @@ async fn serve_connection(inner: Arc<NodeInner>, conn: Connection, inbound: bool
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "Lytt device".to_string());
         inner.touch_peer_seen(&remote_id, None);
-        // Only register as the primary live connection if we don't already have an open one
-        // or if this is a fresh inbound replacement.
-        let already_open = inner
-            .live
-            .lock()
-            .unwrap()
-            .get(&remote_id)
-            .is_some_and(|lp| lp.conn.close_reason().is_none());
-        if !already_open {
-            inner.record_live(remote_id.clone(), conn.clone(), peer_name, None, None);
-        }
+        // A sleeping or restarted player can dial back while the old QUIC
+        // connection is still awaiting a timeout. Route new requests to this
+        // authenticated connection and let existing streams finish.
+        inner.record_live(
+            ConnectionEvent::Connected,
+            remote_id.clone(),
+            conn.clone(),
+            peer_name,
+            None,
+            None,
+        );
     }
 
     while let Ok((send, recv)) = conn.accept_bi().await {
@@ -1202,7 +1263,9 @@ async fn dispatch_request_async(
         WireRequest::ListFiles
         | WireRequest::PutFile { .. }
         | WireRequest::DeleteFile { .. }
-        | WireRequest::GetFile { .. } => {
+        | WireRequest::GetFile { .. }
+        | WireRequest::Catalog { .. }
+        | WireRequest::AudioPart { .. } => {
             if !inner.is_paired(&remote_id) {
                 return WireResponse::Error("device is not paired".into());
             }
@@ -1265,7 +1328,14 @@ fn dispatch_request(
                 paired_at_ms: now,
                 last_seen_ms: now,
             });
-            inner.record_live(remote_id.to_string(), conn.clone(), clean_name, None, None);
+            inner.record_live(
+                ConnectionEvent::Connected,
+                remote_id.to_string(),
+                conn.clone(),
+                clean_name,
+                None,
+                None,
+            );
             WireResponse::PairResult {
                 accepted: true,
                 device_name: inner.device_name.clone(),
@@ -1292,6 +1362,17 @@ fn dispatch_request(
                 }
                 WireRequest::DeleteFile { rel_path } => handle_delete_file(inner, &rel_path),
                 WireRequest::GetFile { rel_path } => handle_get_file(inner, &rel_path),
+                WireRequest::Catalog { offset, revision } => inner
+                    .library
+                    .read()
+                    .unwrap()
+                    .page(offset as usize, revision),
+                WireRequest::AudioPart {
+                    rel_path,
+                    index,
+                    version,
+                } => audio::serve(inner, &rel_path, index, version)
+                    .unwrap_or_else(|_| WireResponse::Error("Audio unavailable or changed".into())),
                 WireRequest::Pair { .. } => unreachable!(),
             }
         }
@@ -1382,7 +1463,7 @@ fn handle_put_file(inner: &NodeInner, rel_path: &str, bytes: &[u8]) -> WireRespo
     {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             return WireResponse::Error(
-                "Kompakt denied storage access — enable All Files Access in Lytt Settings on your Kompakt"
+                "Phone denied storage access — enable All Files Access in Lytt Settings on your phone"
                     .into(),
             );
         }
@@ -1392,7 +1473,7 @@ fn handle_put_file(inner: &NodeInner, rel_path: &str, bytes: &[u8]) -> WireRespo
     if let Err(e) = std::fs::write(&tmp, bytes) {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             return WireResponse::Error(
-                "Kompakt denied storage write — enable All Files Access in Lytt Settings on your Kompakt"
+                "Phone denied storage write — enable All Files Access in Lytt Settings on your phone"
                     .into(),
             );
         }
@@ -1472,11 +1553,73 @@ mod tests {
     use lytt_proto::AudioKind;
 
     #[tokio::test]
-    async fn direct_only_keeps_only_lan_discovery() {
+    async fn direct_restarts_reuse_the_fallback_port() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let path = data.path().join("iroh_node.key");
         let key = iroh::SecretKey::generate();
-        let endpoint = bind_lytt_endpoint_with_mode(key, RelayMode::Disabled)
-            .await
-            .unwrap();
+        let occupied = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        let preferred = occupied.local_addr()?.port();
+        // A lasting conflict must still allow startup on a new port.
+        std::fs::write(path.with_extension("port"), preferred.to_string())?;
+        let open =
+            || bind_lytt_endpoint_with_mode(key.clone(), RelayMode::Disabled, &path, preferred);
+        let port = |ep: &Endpoint| {
+            ep.bound_sockets()
+                .into_iter()
+                .find(|a| a.is_ipv4())
+                .unwrap()
+                .port()
+        };
+        let first = open().await?;
+        let fallback = port(&first);
+        assert_ne!(preferred, fallback);
+        first.close().await;
+        // The dial task can still hold the last endpoint clone when the
+        // player starts again. The UDP port is busy until that task exits.
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drop(first);
+        });
+        // Keep the address the phone remembers even if the preferred port
+        // becomes free while the computer is asleep.
+        drop(occupied);
+        let next = open().await?;
+        release.await?;
+        assert_eq!(port(&next), fallback);
+        next.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn immediate_stop_releases_background_tasks() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let node = LyttSyncNode::open(data.path(), None, "Phone", Arc::new(NoopStorageCallback))?;
+        let inner = Arc::downgrade(&node.inner);
+        node.start(true).await?;
+        // Stop before the spawned tasks get a chance to start waiting.
+        node.stop().await;
+        drop(node);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while inner.strong_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_only_keeps_only_lan_discovery() {
+        let data = tempfile::tempdir().unwrap();
+        let key = iroh::SecretKey::generate();
+        let endpoint = bind_lytt_endpoint_with_mode(
+            key,
+            RelayMode::Disabled,
+            &data.path().join("iroh_node.key"),
+            DEFAULT_LYTT_LAN_PORT,
+        )
+        .await
+        .unwrap();
         assert_eq!(endpoint.address_lookup().unwrap().len(), 1);
         assert!(endpoint.addr().relay_urls().next().is_none());
         endpoint.close().await;
@@ -1573,6 +1716,178 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fresh_inbound_connection_replaces_a_stale_route_for_audio() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = |name: &str| {
+            LyttSyncNode::open(
+                dir.path().join(name),
+                None,
+                name,
+                Arc::new(NoopStorageCallback),
+            )
+        };
+        let phone = open("Phone")?;
+        let old = open("Computer")?;
+        let phone_addr = start_local_node(&phone).await;
+        let addr = start_local_node(&old).await;
+        let ticket = old.begin_pairing(120)?;
+        phone
+            .pair_with_ticket_and_addr(&ticket.ticket, Some(addr))
+            .await?;
+        let (_, stale) = phone.active_connection().await?;
+        assert!(phone.catalog().await?.1.is_empty());
+
+        // The old process has gone away from the user's perspective but
+        // the phone has yet to time it out. The computer dials back first.
+        let fresh = open("Computer")?;
+        assert_eq!(old.endpoint_id(), fresh.endpoint_id());
+        let path = dir.path().join("note.wav");
+        std::fs::write(&path, [42; 200])?;
+        let listing = fresh.publish(vec![library::Local {
+            path,
+            title: "Note".into(),
+            artist: String::new(),
+            secs: None,
+            category: 0,
+            relative: None,
+        }])?;
+        start_local_node(&fresh).await;
+        let ep = fresh.inner.endpoint.read().unwrap().clone().unwrap();
+        let incoming = ep.connect(phone_addr, SYNC_ALPN).await?;
+        tokio::spawn(serve_connection(
+            fresh.inner.clone(),
+            incoming.clone(),
+            false,
+        ));
+        let ping = WireRequest::Ping {
+            device_name: "Computer".into(),
+        };
+        assert!(matches!(
+            send_rpc(&incoming, &ping).await?,
+            WireResponse::Pong { .. }
+        ));
+        assert!(stale.close_reason().is_none());
+        phone.inner.record_live(
+            ConnectionEvent::Heartbeat,
+            old.endpoint_id(),
+            stale,
+            "Computer".into(),
+            None,
+            None,
+        );
+        let (_, tracks) = phone.catalog().await?;
+        assert_eq!(tracks.len(), 1);
+        let shared = format!("Shared/{}", library::name(&listing[0].1));
+        let mut audio = phone.open_audio(&shared).await?;
+        assert_eq!(audio.part(0).await?, [42; 200]);
+        old.stop().await;
+        fresh.stop().await;
+        phone.stop().await;
+        Ok(())
+    }
+
+    #[test]
+    fn paired_catalog_is_bidirectional_and_downloads_are_per_device() -> Result<()> {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?,
+        );
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("phone");
+        let storage = dir.path().join("sd");
+        std::fs::create_dir_all(storage.join("Music"))?;
+        let phone = LyttSyncNode::open(
+            &root,
+            Some(storage.clone()),
+            "Phone",
+            Arc::new(NoopStorageCallback),
+        )?;
+        let desktop = LyttSyncNode::open(
+            dir.path().join("desktop"),
+            None,
+            "Computer",
+            Arc::new(NoopStorageCallback),
+        )?;
+        let data = vec![6; 1_600_000];
+        let original = dir.path().join("original.wav");
+        let local = storage.join("Music/Recording.wav");
+        std::fs::write(&original, &data)?;
+        std::fs::write(&local, [8; 1000])?;
+        let track = |path: &Path, title: &str| library::Local {
+            path: path.into(),
+            title: title.into(),
+            artist: "Field notes".into(),
+            secs: Some(10),
+            category: 0,
+            relative: None,
+        };
+        let registration = desktop.publish(vec![track(&original, "One")])?;
+        let id = &registration[0].1.id;
+        let addr = rt.block_on(start_local_node(&desktop));
+        rt.block_on(start_local_node(&phone));
+        let ticket = desktop.begin_pairing(120)?;
+        rt.block_on(phone.pair_with_ticket_and_addr(&ticket.ticket, Some(addr)))?;
+        let app = mobile::Library::new(&root);
+        let refresh = || -> Result<serde_json::Value> {
+            Ok(serde_json::from_str(&app.update(
+                &phone,
+                &rt,
+                vec![track(&local, "Two")],
+                false,
+            )?)?)
+        };
+        let cards = refresh()?;
+        assert_eq!(cards["tracks"][0]["computer"], true);
+        assert_eq!(cards["tracks"][0]["downloaded"], false);
+        let path = PathBuf::from(cards["tracks"][0]["path"].as_str().unwrap());
+        let (_, rows) = rt.block_on(desktop.catalog())?;
+        assert_eq!(rows[0].title, "Two");
+        let cached = desktop
+            .inner
+            .remote_catalog
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert_eq!(rt.block_on(desktop.catalog())?.1, rows);
+        assert!(Arc::ptr_eq(
+            &cached,
+            desktop
+                .inner
+                .remote_catalog
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+        ));
+        let mut stream = app.open(&phone, rt.clone(), id)?;
+        assert_eq!(stream.read_at(1_400_000, 11)?, [6; 11]);
+        assert_eq!(stream.read_at(0, 7)?, [6; 7]);
+        assert!(!path.exists());
+        app.save(&phone, rt.clone(), id)?;
+        assert_eq!(refresh()?["tracks"][0]["downloaded"], true);
+        assert_eq!(std::fs::read(&path)?, data);
+        // A newly available copy invalidates the computer's cached revision.
+        assert_eq!(rt.block_on(desktop.catalog())?.1.len(), 2);
+        app.remove(&phone, &rt, id)?;
+        assert!(!path.exists());
+        assert_eq!(refresh()?["tracks"][0]["downloaded"], false);
+        app.save(&phone, rt.clone(), id)?;
+        rt.block_on(phone.stop());
+        rt.block_on(desktop.stop());
+        let card = &refresh()?["tracks"][0];
+        assert_eq!(card["computer"], false);
+        assert_eq!(card["downloaded"], true);
+        assert_eq!(app.open(&phone, rt.clone(), id)?.read_at(1200, 1)?, [6]);
+        assert!(app.remove(&phone, &rt, id).is_err());
+        assert_eq!(std::fs::read(&path)?, data);
+        assert_eq!(std::fs::read(original)?, data);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn phone_pairs_desktop_then_desktop_pushes_large_file_with_concurrent_pings() {
         let desktop_dir = tempfile::tempdir().unwrap();
         let phone_dir = tempfile::tempdir().unwrap();
@@ -1591,7 +1906,7 @@ mod tests {
         let phone = LyttSyncNode::open(
             phone_dir.path(),
             Some(phone_storage.path().to_path_buf()),
-            "Kompakt",
+            "Phone",
             phone_cb.clone(),
         )
         .unwrap();
@@ -1599,7 +1914,7 @@ mod tests {
         let desktop_addr = start_local_node(&desktop).await;
         let phone_addr = start_local_node(&phone).await;
 
-        // Real-world flow: Desktop shows QR, Kompakt scans it (outbound conn from Kompakt -> Desktop).
+        // Real-world flow: Desktop shows QR, Phone scans it (outbound conn from Phone -> Desktop).
         let session = desktop.begin_pairing(120).unwrap();
         let paired = phone
             .pair_with_ticket_and_addr(&session.ticket, Some(desktop_addr.clone()))
@@ -1615,7 +1930,32 @@ mod tests {
             .unwrap()
             .insert(phone.endpoint_id(), phone_addr.clone());
 
-        // Immediately list files on Kompakt over the SAME connection Kompakt initiated!
+        // Both players can use the same connection. The phone sees catalog
+        // metadata before it needs a copy and never receives a desktop path.
+        let local = desktop_dir.path().join("private-name.wav");
+        let body = vec![7u8; 1_600_000];
+        std::fs::write(&local, &body).unwrap();
+        let registered = desktop
+            .publish(vec![library::Local {
+                path: local.clone(),
+                title: "Morning".into(),
+                artist: "Field".into(),
+                secs: Some(14),
+                category: 0,
+                relative: None,
+            }])
+            .unwrap();
+        let token = library::name(&registered[0].1);
+        let (_, rows) = phone.catalog().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].relative, None);
+        assert_eq!(rows[0].title, "Morning");
+        assert!(phone.open_audio("Shared/private-name.wav").await.is_err());
+        let mut stream = phone.open_audio(&format!("Shared/{token}")).await.unwrap();
+        assert_eq!(stream.part(2).await.unwrap()[0], 7);
+        std::fs::write(&local, b"changed").unwrap();
+        assert!(stream.part(1).await.is_err());
+        // Immediately list files on Phone over the SAME connection Phone initiated!
         let (files, _state, stats) = desktop.rpc_list_files().await.unwrap();
         assert!(files.is_empty());
         assert_eq!(stats.free_bytes, Some(8 * 1024 * 1024 * 1024));
@@ -1652,6 +1992,21 @@ mod tests {
         let (files_after, _, _) = desktop.rpc_list_files().await.unwrap();
         assert_eq!(files_after.len(), 1);
         assert_eq!(files_after[0].rel_path, rel);
+        let mut remote = desktop.open_audio(rel).await.unwrap();
+        assert_eq!(remote.size(), written.len() as u64);
+        let chunk = atlify_heim::files::PART_BYTES;
+        assert_eq!(remote.part(3).await.unwrap(), written[3 * chunk..4 * chunk]);
+        assert_eq!(remote.part(0).await.unwrap(), written[..chunk]);
+        assert!(remote.part(8).await.is_err());
+        assert!(
+            desktop
+                .open_audio("Music/.kompakt-music-state.json")
+                .await
+                .is_err()
+        );
+        assert!(desktop.open_audio("Music/../secret.mp3").await.is_err());
+        std::fs::write(phone_storage.path().join(rel), b"replacement").unwrap();
+        assert!(remote.part(1).await.is_err());
 
         desktop.rpc_delete_file(rel).await.unwrap();
         assert!(!phone_storage.path().join(rel).exists());

@@ -1,13 +1,13 @@
 //! The title bar and the left-hand column: views, subscriptions, the phone.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::progress::Progress;
+
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use lytt_core::naming::format_bytes;
+
 use lytt_core::{Feed, Playlist};
 
 use crate::app::{Lytt, Selection};
@@ -117,13 +117,33 @@ impl Lytt {
 
     pub(crate) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let downloads_badge =
-            (self.waiting_for_phone > 0).then(|| self.waiting_for_phone.to_string());
+            (self.download_counts.0 > 0).then(|| self.download_counts.0.to_string());
         // Build the pieces that need `cx` mutably before borrowing the theme.
+        let library = self
+            .nav_item(
+                "nav-library",
+                crate::icons::LyttIcon::Headphones,
+                "Library",
+                None,
+                Selection::Library,
+                cx,
+            )
+            .into_any_element();
+        let queue = self
+            .nav_item(
+                "nav-queue",
+                crate::icons::LyttIcon::Queue,
+                "Queue",
+                (!self.player.queue.is_empty()).then(|| self.player.queue.len().to_string()),
+                Selection::Queue,
+                cx,
+            )
+            .into_any_element();
         let latest = self
             .nav_item(
                 "nav-latest",
                 crate::icons::LyttIcon::Sparkles,
-                "Latest",
+                "Discover",
                 None,
                 Selection::Latest,
                 cx,
@@ -131,9 +151,9 @@ impl Lytt {
             .into_any_element();
         let downloads = self
             .nav_item(
-                "nav-phone",
-                crate::icons::LyttIcon::Smartphone,
-                "On Kompakt",
+                "nav-downloads",
+                crate::icons::LyttIcon::ArrowDownToLine,
+                "Downloads",
                 downloads_badge,
                 Selection::Phone,
                 cx,
@@ -157,7 +177,14 @@ impl Lytt {
             .bg(theme.sidebar)
             .border_r_1()
             .border_color(theme.sidebar_border)
-            .child(v_flex().p_2().gap_0p5().child(latest).child(downloads))
+            .child(
+                v_flex()
+                    .p_2()
+                    .gap_0p5()
+                    .child(library)
+                    .child(queue)
+                    .child(downloads),
+            )
             .child(
                 h_flex()
                     .px_4()
@@ -191,6 +218,7 @@ impl Lytt {
             .when(!playlist_items.is_empty(), |col| {
                 col.child(v_flex().px_2().pb_1().gap_0p5().children(playlist_items))
             })
+            .child(v_flex().px_2().pt_2().child(latest))
             .child(
                 div()
                     .px_4()
@@ -363,15 +391,12 @@ impl Lytt {
             .on_click(cx.listener(move |this, _, _, cx| this.select(Selection::Feed(id), cx)))
     }
 
-    /// The paired Kompakt over Iroh 1.7 P2P: connection status, QR pairing entry,
+    /// The paired Phone over Iroh 1.7 P2P: connection status, QR pairing entry,
     /// and transfer progress.
     fn render_device_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let connected = self.phone_connected();
         let paired = !self.paired_peers.is_empty();
-        let waiting = self.waiting_for_phone;
-        let transfer = self.transfer.clone();
-
         let dot_color = if connected {
             rgb(0x22C55E).into()
         } else if paired {
@@ -386,20 +411,23 @@ impl Lytt {
             if self.sync_status.direct_only {
                 "Waiting · Local only".to_string()
             } else {
-                "Waiting for Kompakt".to_string()
+                "Waiting for phone".to_string()
             }
         } else {
-            "Not paired · Iroh P2P".to_string()
+            "Not paired".to_string()
         };
 
-        let peer_title = if connected {
-            format::device_name(&self.device)
-        } else if let Some(first) = self.paired_peers.first() {
-            first.name.clone()
+        let peer_title = "Phone";
+        let home = &self.player.catalog;
+        let detail = if home.online() {
+            "Audio connected"
+        } else if home.home.enabled() {
+            "Checking connection"
+        } else if home.home.configured() {
+            "Audio paused"
         } else {
-            "Kompakt".to_string()
+            "Optional backup"
         };
-
         v_flex()
             .m_2()
             .p_3()
@@ -454,72 +482,47 @@ impl Lytt {
                             ),
                     ),
             )
-            .when(transfer.active, |card| {
-                let value = format::percent(transfer.done_bytes, Some(transfer.total_bytes));
-                card.child(
-                    v_flex()
-                        .gap_1p5()
-                        .child(Progress::new("transfer").small().map(|bar| match value {
-                            Some(value) => bar.value(value),
-                            None => bar.loading(true),
-                        }))
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                    format!(
-                                        "Sending {} of {}  ·  {}",
-                                        transfer.index.max(1),
-                                        transfer.count,
-                                        format_bytes(transfer.total_bytes)
-                                    ),
-                                ))
-                                .child(
-                                    Button::new("stop-transfer")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Stop")
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            this.engine.cancel_transfer()
-                                        })),
-                                ),
-                        ),
-                )
-            })
-            .when(!transfer.active && connected && waiting > 0, |card| {
-                card.child(
-                    Button::new("send-all")
-                        .primary()
-                        .small()
-                        .w_full()
-                        .icon(crate::icons::icon(crate::icons::LyttIcon::Send))
-                        .label(format!("Send {waiting} over Iroh"))
-                        .tooltip("Send everything that is waiting over Iroh P2P (Ctrl+Enter)")
-                        .on_click(cx.listener(|this, _, _, _| this.engine.send_to_device(None))),
-                )
-            })
-            .when(
-                !transfer.active && !connected && paired && waiting > 0,
-                |card| {
-                    card.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "{waiting} queued. Syncs automatically when Kompakt comes online.",
-                            )),
+            .child(
+                h_flex()
+                    .gap_2p5()
+                    .items_center()
+                    .child(
+                        crate::icons::icon(crate::icons::LyttIcon::Home)
+                            .size_5()
+                            .text_color(theme.muted_foreground),
                     )
-                },
+                    .child(
+                        v_flex()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("Heim"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(detail),
+                            ),
+                    ),
+            )
+            .child(
+                Button::new("connected-apps")
+                    .small()
+                    .ghost()
+                    .w_full()
+                    .label("Connected devices & apps")
+                    .on_click(cx.listener(|this, _, _, cx| this.select(Selection::Settings, cx))),
             )
             .when(!paired, |card| {
                 card.child(
-                    Button::new("pair-kompakt-sidebar")
+                    Button::new("pair-phone-sidebar")
                         .primary()
                         .small()
                         .w_full()
                         .icon(crate::icons::icon(crate::icons::LyttIcon::QrCode))
-                        .label("Pair Kompakt")
+                        .label("Pair phone")
                         .tooltip("Show QR code to pair over Iroh P2P")
                         .on_click(
                             cx.listener(|this, _, window, cx| this.start_pairing(window, cx)),

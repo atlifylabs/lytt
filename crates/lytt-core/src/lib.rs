@@ -6,6 +6,7 @@ pub mod download;
 pub mod engine;
 pub mod feeds;
 pub mod http;
+pub mod library;
 pub mod media;
 pub mod model;
 pub mod naming;
