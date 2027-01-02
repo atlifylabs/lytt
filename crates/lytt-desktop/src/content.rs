@@ -10,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lytt_core::{EpisodeState, Feed, Playlist};
 
-use crate::app::{Lytt, MediaKindFilter, PlaybackFilter, Selection};
+use crate::app::{Lytt, Selection};
 use crate::format;
 use crate::sidebar::cover;
 
@@ -21,7 +21,9 @@ impl Lytt {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let body = match self.selection {
-            Selection::Library | Selection::Queue => self.library_page(cx),
+            Selection::Music | Selection::Podcasts | Selection::Audiobooks | Selection::Queue => {
+                self.library_page(cx)
+            }
             Selection::Settings => self.render_settings(window, cx).into_any_element(),
             Selection::Feed(_) => match self.selected_feed().cloned() {
                 Some(feed) => v_flex()
@@ -42,31 +44,28 @@ impl Lytt {
                 ))
                 .child(self.episode_list(cx))
                 .into_any_element(),
-            Selection::Phone => {
-                let all_taken = self.engine.taken();
-                let actions = self.phone_actions(&all_taken, cx);
-                let title: SharedString = "Downloads".into();
-                let summary = self.phone_summary(&all_taken);
-                let filters = self.phone_filter_bar(&all_taken, cx);
+            Selection::Playlists => self.playlists_page(cx),
+            Selection::Transfers => {
+                let pending = self.episodes.clone();
+                let actions = self.phone_actions(&pending, cx);
+                let summary = if pending.is_empty() {
+                    "Completed downloads appear in the Offline filter.".to_owned()
+                } else {
+                    format::count(pending.len(), "transfer", "transfers")
+                };
                 v_flex()
                     .size_full()
-                    .child(self.plain_header(title, summary, actions, cx))
-                    .when(!all_taken.is_empty(), |col| col.child(filters))
+                    .child(self.plain_header("Transfers", summary, actions, cx))
                     .child(self.episode_list(cx))
                     .into_any_element()
             }
             Selection::Playlist(_) => match self.selected_playlist().cloned() {
                 Some(pl) => {
                     let actions = self.playlist_actions(&pl, cx);
-                    let phone = format::device_name(&self.device);
                     let summary = if pl.track_count == 0 {
                         "Empty playlist. Use the + button on any track to add it here.".to_string()
                     } else {
-                        format!(
-                            "{}  ·  {} on {phone}",
-                            format::count(pl.track_count as usize, "track", "tracks"),
-                            pl.on_device_count
-                        )
+                        format::count(pl.track_count as usize, "track", "tracks")
                     };
                     v_flex()
                         .size_full()
@@ -83,88 +82,6 @@ impl Lytt {
             .h_full()
             .child(body)
             .into_any_element()
-    }
-
-    fn phone_filter_bar(
-        &self,
-        all_taken: &[lytt_core::Episode],
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = cx.theme();
-        let kind_count =
-            |k: MediaKindFilter| -> usize { all_taken.iter().filter(|e| k.matches(e)).count() };
-        let status_count = |s: PlaybackFilter| -> usize {
-            all_taken
-                .iter()
-                .filter(|e| self.phone_kind.matches(e) && s.matches(e))
-                .count()
-        };
-
-        let kind_options = [
-            MediaKindFilter::All,
-            MediaKindFilter::Podcasts,
-            MediaKindFilter::Music,
-        ];
-        let status_options = [
-            (PlaybackFilter::Listened, "Listened"),
-            (PlaybackFilter::InProgress, "In progress"),
-            (PlaybackFilter::Unlistened, "Unlistened"),
-        ];
-
-        let mut bar = h_flex()
-            .px_8()
-            .py_2p5()
-            .gap_1p5()
-            .items_center()
-            .bg(theme.popover)
-            .border_b_1()
-            .border_color(theme.border);
-
-        for kind in kind_options {
-            let n = kind_count(kind);
-            let active = self.phone_kind == kind;
-            let text = if kind == MediaKindFilter::All || n == 0 {
-                kind.label().to_string()
-            } else {
-                format!("{} ({n})", kind.label())
-            };
-            let btn = Button::new(("phone-kind", kind as usize))
-                .xsmall()
-                .rounded_full()
-                .label(text)
-                .map(|b| if active { b.primary() } else { b.ghost() })
-                .on_click(cx.listener(move |this, _, _, cx| this.set_phone_kind(kind, cx)));
-            bar = bar.child(btn);
-        }
-
-        bar = bar.child(div().w(px(1.)).h_4().mx_1().bg(theme.border));
-
-        for (status, label) in status_options {
-            let n = status_count(status);
-            let active = self.phone_status == status;
-            let text = if n == 0 {
-                label.to_string()
-            } else {
-                format!("{label} ({n})")
-            };
-            let btn = Button::new(("phone-status", status as usize))
-                .xsmall()
-                .rounded_full()
-                .label(text)
-                .map(|b| if active { b.primary() } else { b.ghost() })
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_phone_status(status, cx)));
-            bar = bar.child(btn);
-        }
-
-        bar.into_any_element()
-    }
-
-    fn phone_summary(&self, all_taken: &[lytt_core::Episode]) -> String {
-        let local = all_taken.iter().filter(|e| e.local_path.is_some()).count();
-        format!(
-            "{} on this computer",
-            format::count(local, "download", "downloads")
-        )
     }
 
     fn phone_actions(
@@ -468,13 +385,7 @@ impl Lytt {
     pub(crate) fn episode_list(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if self.episodes.is_empty() {
             let text = match self.selection {
-                Selection::Phone
-                    if self.phone_kind != MediaKindFilter::All
-                        || self.phone_status != PlaybackFilter::Any =>
-                {
-                    "No items match this filter."
-                }
-                Selection::Phone => "Downloads from Discover and your library appear here.",
+                Selection::Transfers => "No active or failed downloads.",
                 Selection::Latest => "No episodes yet. Try refreshing.",
                 _ => "Nothing is listed here yet.",
             };

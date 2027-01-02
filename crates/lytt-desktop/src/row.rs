@@ -137,7 +137,10 @@ impl Lytt {
             return div().h(px(ROW_HEIGHT)).into_any_element();
         };
         let theme = cx.theme();
-        if matches!(self.selection, Selection::Library | Selection::Queue) {
+        if matches!(
+            self.selection,
+            Selection::Music | Selection::Podcasts | Selection::Audiobooks | Selection::Queue
+        ) {
             return self.track_row(episode, cx);
         }
         let with_show = !matches!(self.selection, Selection::Feed(_));
@@ -164,7 +167,7 @@ impl Lytt {
                             .truncate()
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
-                            .when(settled && self.selection != Selection::Phone, |title| {
+                            .when(settled && self.selection != Selection::Transfers, |title| {
                                 title.text_color(theme.muted_foreground)
                             })
                             .when(open_url.is_some(), |title| {
@@ -506,7 +509,7 @@ impl Lytt {
                 .ghost()
                 .small()
                 .icon(crate::icons::icon(crate::icons::LyttIcon::ArrowDownToLine))
-                .disabled(!ready || self.downloading.contains(&id))
+                .disabled(!ready || self.downloading.contains_key(&id))
                 .tooltip("Download for offline")
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.save_offline(item.clone(), window, cx)

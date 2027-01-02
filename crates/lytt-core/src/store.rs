@@ -102,6 +102,8 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE episodes ADD COLUMN file_stamp TEXT;
      CREATE INDEX episode_audio ON episodes(audio_id);
      CREATE TABLE audio_files (digest TEXT PRIMARY KEY, body BLOB NOT NULL, confirmed INTEGER NOT NULL);",
+    // 6: Keep the source category when the publishing device is asleep.
+    "ALTER TABLE episodes ADD COLUMN audio_kind INTEGER CHECK(audio_kind BETWEEN 0 AND 2);",
 ];
 
 const EPISODE_COLUMNS: &str = "e.id, e.feed_id, COALESCE(f.title, e.show), e.guid, e.title, \
@@ -110,7 +112,7 @@ const EPISODE_COLUMNS: &str = "e.id, e.feed_id, COALESCE(f.title, e.show), e.gui
      e.image_path, e.remove_pending, e.device_stale_path, e.downloaded_at, \
      e.listened, e.playback_pos_secs, e.pinned, e.liked, e.played_ms, e.position_ms, \
      e.observed_at, e.resume_ms, e.audio_id, e.file_stamp, \
-     EXISTS(SELECT 1 FROM audio_files a WHERE a.digest=e.audio_id AND a.confirmed=1)";
+     EXISTS(SELECT 1 FROM audio_files a WHERE a.digest=e.audio_id AND a.confirmed=1), e.audio_kind";
 
 const EPISODE_FROM: &str = "FROM episodes e LEFT JOIN feeds f ON f.id = e.feed_id";
 
@@ -126,6 +128,7 @@ fn episode_from_row(row: &Row<'_>) -> rusqlite::Result<Episode> {
             audio_id: row.get(31)?,
             file_stamp: row.get(32)?,
             stored: row.get(33)?,
+            category: row.get(34)?,
         },
         id: row.get(0)?,
         feed_id: row.get(1)?,
@@ -981,6 +984,12 @@ impl Store {
 
     /// Include tracks that only exist on Heim. A media ID follows the
     /// same bytes across streaming, download and a later local import.
+    pub fn track_by_audio_id(&self, id: &str) -> Result<Option<Episode>> {
+        Ok(self
+            .query_episodes("WHERE e.audio_id = ?1 ORDER BY e.id LIMIT 1", params![id])?
+            .pop())
+    }
+
     pub fn playback_paths(&self) -> Result<Vec<String>> {
         let db = self.conn();
         let mut stmt = db.prepare(

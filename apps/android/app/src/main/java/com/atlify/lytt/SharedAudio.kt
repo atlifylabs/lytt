@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.MediaDataSource
 import android.os.Environment
 import android.widget.Toast
+import com.atlify.lytt.ffi.FfiDownloadProgress
 import com.atlify.lytt.ffi.FfiPhoneCallback
 import com.atlify.lytt.ffi.FfiStorageStats
 import com.atlify.lytt.ffi.LyttNode
@@ -34,9 +35,67 @@ data class AudioCopy(
     }
 }
 
-internal data class BackupSource(val id: String, val backedUp: Boolean)
+internal data class BackupSource(val id: String, val backedUp: Boolean, val size: Long)
+
+internal data class PeerPlayer(val id: String, val position: Long, val playing: Boolean, val offered: Boolean)
 
 internal object SharedAudio {
+    val peer = MutableStateFlow<PeerPlayer?>(null)
+    val takingOver = MutableStateFlow(false)
+    val handedOff = MutableStateFlow<String?>(null)
+    fun idOf(track: Track) = track.copyInfo?.id ?: sources.value[track.path]?.id
+
+    // Called on the main thread so the sampled MediaPlayer position and the
+    // track that owns it cannot change between sampling and a requested pause.
+    fun publishPlayer(n: LyttNode) {
+        val state = PlaybackController.state.value
+        val id = state.currentTrack?.let(::idOf).orEmpty()
+        val position = if (state.isPlaying) PlaybackController.currentPositionMs() else state.positionMs
+        val claimed = n.publishPlayback(id, position, state.durationMs, state.isPlaying)
+        if (claimed) {
+            handedOff.value = id
+            if (state.isPlaying) PlaybackController.togglePlayPause()
+        } else if (state.isPlaying || id != handedOff.value) {
+            handedOff.value = null
+        }
+    }
+
+    private fun remote(context: Context, claim: String): PeerPlayer? = useNode(context) { n ->
+        val raw = n.peerPlayback(claim)
+        if (raw == "null") null else JSONObject(raw).let {
+            PeerPlayer(it.getString("id"), it.getLong("position_ms"), it.getBoolean("playing"), it.getBoolean("offered"))
+        }
+    }
+
+    suspend fun pollPlayer(context: Context) {
+        val next = withContext(Dispatchers.IO) { runCatching { remote(context, "") }.getOrNull() }
+        if (!takingOver.value) peer.value = next
+    }
+
+    fun continueHere(context: Context, track: Track, id: String) {
+        val app = context.applicationContext
+        if (!takingOver.compareAndSet(false, true)) return
+        worker.launch {
+            try {
+                if (track.copyInfo != null && !File(track.path).isFile &&
+                    (!track.copyInfo.available || !AudioPolicy.canStream(app))) {
+                    notify(app, "Connect to Wi-Fi or download the track first.")
+                    return@launch
+                }
+                val current = remote(app, id) ?: error("Track changed")
+                withContext(Dispatchers.Main) {
+                    handedOff.value = null
+                    peer.value = null
+                    PlaybackController.continueHere(app, track, current.position)
+                }
+            } catch (_: Exception) {
+                notify(app, "Couldn’t continue. Check your computer and try again.")
+            } finally {
+                takingOver.value = false
+            }
+        }
+    }
+
     private val worker = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val catalogLock = Mutex()
     private val downloads = Mutex()
@@ -44,6 +103,9 @@ internal object SharedAudio {
     private val retired = mutableSetOf<LyttNode>()
     private var live: LyttNode? = null
     private var standalone: LyttNode? = null
+    val progress = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val buffer = MutableStateFlow<StreamWindow?>(null)
+    val batchStatus = MutableStateFlow("")
     val pending = MutableStateFlow<Set<String>>(emptySet())
     val sources = MutableStateFlow<Map<String, BackupSource>>(emptyMap())
     val cards = MutableStateFlow<List<Track>>(emptyList())
@@ -122,10 +184,10 @@ internal object SharedAudio {
                 val result = JSONObject(useNode(context) { it.audioCatalog(files.toString(), sync) })
                 ensureActive()
                 val indexed = result.optJSONArray("sources")
-                sources.value = if (indexed != null && enabled(context)) buildMap {
+                sources.value = if (indexed != null) buildMap {
                     for (i in 0 until indexed.length()) {
                         val entry = indexed.getJSONObject(i)
-                        put(entry.getString("path"), BackupSource(entry.getString("id"), entry.getBoolean("backed_up")))
+                        put(entry.getString("path"), BackupSource(entry.getString("id"), entry.getBoolean("backed_up"), entry.getLong("size")))
                     }
                 } else emptyMap()
                 val list = result.getJSONArray("tracks")
@@ -149,6 +211,9 @@ internal object SharedAudio {
                     )
                 }
                 if (sync && enabled(context)) {
+                    if (!result.optBoolean("error") && AudioPolicy.automatic(context)) {
+                        backUpBatch(context.applicationContext)
+                    }
                     status.value = if (result.optBoolean("error")) "Sync incomplete · Check Heim and storage" else "Connected"
                 }
             } catch (e: CancellationException) {
@@ -157,6 +222,36 @@ internal object SharedAudio {
                 status.value = "Couldn’t refresh the shared library"
             }
         }
+    }
+
+    // Runs under catalogLock on the IO dispatcher. Each file is separately
+    // acknowledged, so changing settings never starts another transfer.
+    private suspend fun backUpBatch(app: Context) {
+        val missing = sources.value.values.filterNot { it.backedUp }.distinctBy { it.id }
+        if (missing.isEmpty()) {
+            batchStatus.value = "All phone tracks backed up"
+            return
+        }
+        var saved = 0
+        for (source in missing.take(8)) {
+            currentCoroutineContext().ensureActive()
+            if (!enabled(app) || !AudioPolicy.automatic(app)) return
+            if (!AudioPolicy.localRoute(app)) {
+                batchStatus.value = "Waiting for Wi-Fi"
+                return
+            }
+            try {
+                batchStatus.value = "Backing up · ${missing.size - saved} left"
+                useNode(app) { it.backupAudio(source.id) }
+                saved++
+            } catch (_: Exception) {
+                batchStatus.value = "Backup stopped. Check Heim storage and connection."
+                AudioPolicy.setAutomatic(app, false)
+                return
+            }
+        }
+        batchStatus.value = if (missing.size == saved) "All phone tracks backed up" else "${missing.size - saved} left"
+        refresh()
     }
 
     fun backup(context: Context, source: BackupSource) {
@@ -191,13 +286,21 @@ internal object SharedAudio {
             try {
                 downloads.withLock {
                     useNode(app) { n ->
-                        if (copy.downloaded) n.removeDownload(copy.id) else n.downloadAudio(copy.id)
+                        if (copy.downloaded) n.removeDownload(copy.id) else {
+                            progress.value = progress.value + (copy.id to 0)
+                            n.downloadAudio(copy.id, object : FfiDownloadProgress {
+                                override fun transferred(done: Long, total: Long) {
+                                    progress.value = progress.value + (copy.id to ((done * 100 / total).toInt()))
+                                }
+                            })
+                        }
                     }
                 }
                 notify(app, if (copy.downloaded) "Removed download" else "Downloaded for offline listening")
             } catch (_: Exception) {
                 notify(app, if (copy.downloaded) "Keeping this copy. Check the other device." else "Couldn’t download. Check the connection and free space.")
             } finally {
+                progress.value = progress.value - copy.id
                 synchronized(this@SharedAudio) { pending.value -= copy.id }
                 refresh()
             }
@@ -215,15 +318,31 @@ internal object SharedAudio {
         private var node: LyttNode? = null
         private var key = -1L
         @Volatile private var closed = false
+        private var window: StreamWindow? = null
+        @Volatile var blocked = false
+            private set
         override fun getSize() = copy.size
         @Synchronized override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
             if (closed || position >= copy.size) return -1
             if (size == 0) return 0
             try {
                 val n = node ?: acquire(app).also { node = it }
-                if (key < 0) key = n.openTrack(copy.id)
+                // Check each new range, including a network change during playback.
+                val cached = window
+                if (cached == null || position / cached.partBytes !in cached.parts) {
+                    if (!AudioPolicy.canStream(app)) {
+                        blocked = true
+                        throw IOException("Streaming requires Wi-Fi")
+                    }
+                }
+                if (key < 0) {
+                    key = n.openTrack(copy.id)
+                    window = StreamWindow(copy.id, copy.size, n.audioPartBytes())
+                }
                 val bytes = n.readTrack(key, position, minOf(size, 128 * 1024))
                 if (bytes.isEmpty()) return -1
+                window = window?.read(position)
+                if (!closed) SharedAudio.buffer.value = window
                 bytes.copyInto(buffer, offset)
                 return bytes.size
             } catch (e: Exception) {
@@ -232,6 +351,7 @@ internal object SharedAudio {
         }
         override fun close() {
             closed = true
+            SharedAudio.buffer.compareAndSet(window, null)
             worker.launch {
                 synchronized(this@Source) {
                     node?.let {

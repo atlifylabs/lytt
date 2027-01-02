@@ -245,7 +245,22 @@ impl Player {
         self.current = None;
         self.view = View::default();
     }
+    /// Release the old sink and its stale position after the phone takes over.
+    /// Keep the queue so the desktop can resume from the phone's next update.
+    pub fn yield_to_phone(&mut self) {
+        self.stop(false);
+    }
     pub fn start(&mut self, id: EpisodeId) {
+        self.start_at(id, None)
+    }
+    pub fn continue_at(&mut self, id: EpisodeId, position: u64) {
+        if !self.queue.contains(&id) {
+            self.queue.push(id);
+            self.persist();
+        }
+        self.start_at(id, Some(position))
+    }
+    fn start_at(&mut self, id: EpisodeId, position: Option<u64>) {
         self.stop(false);
         let Some(e) = self
             .catalog
@@ -257,7 +272,7 @@ impl Player {
         else {
             return;
         };
-        let pos = e.resume_ms();
+        let pos = position.unwrap_or_else(|| e.resume_ms());
         let total = e.duration_secs.unwrap_or_default() as u64 * 1000;
         let state = Arc::new(Mutex::new(Playback {
             pos,

@@ -104,6 +104,11 @@ pub struct FfiStorageStats {
 }
 
 #[export]
+pub trait FfiDownloadProgress: Send + Sync {
+    fn transferred(&self, done: i64, total: i64);
+}
+
+#[export]
 pub trait FfiPhoneCallback: Send + Sync {
     fn on_files_changed(&self, rel_path: String);
     fn on_connection_changed(&self, connected_peers: i32);
@@ -144,6 +149,32 @@ pub struct LyttNode {
 
 #[export]
 impl LyttNode {
+    pub fn publish_playback(
+        &self,
+        id: String,
+        position: i64,
+        duration: i64,
+        playing: bool,
+    ) -> bool {
+        self.node
+            .publish_playback((!id.is_empty()).then_some(lytt_sync::Playing {
+                id,
+                position_ms: position.max(0) as u64,
+                duration_ms: duration.max(position).max(0) as u64,
+                playing,
+                offered: false,
+            }))
+    }
+    pub fn peer_playback(&self, claim: String) -> Result<String, LyttFfiError> {
+        let remote = self
+            .rt
+            .block_on(
+                self.node
+                    .peer_playback((!claim.is_empty()).then_some(claim.as_str())),
+            )
+            .map_err(ffi_err)?;
+        serde_json::to_string(&remote).map_err(ffi_err)
+    }
     pub fn enable_audio(&self, enabled: bool) -> Result<(), LyttFfiError> {
         self.audio.home.set_enabled(enabled).map_err(ffi_err)
     }
@@ -162,9 +193,18 @@ impl LyttNode {
             .backup_track(&self.node, &self.rt, &id)
             .map_err(ffi_err)
     }
-    pub fn download_audio(&self, id: String) -> Result<(), LyttFfiError> {
+    pub fn audio_part_bytes(&self) -> i64 {
+        atlify_heim::files::PART_BYTES as i64
+    }
+    pub fn download_audio(
+        &self,
+        id: String,
+        progress: Arc<dyn FfiDownloadProgress>,
+    ) -> Result<(), LyttFfiError> {
         self.audio
-            .save(&self.node, self.rt.clone(), &id)
+            .save_with_progress(&self.node, self.rt.clone(), &id, |done, total| {
+                progress.transferred(done as i64, total as i64);
+            })
             .map_err(ffi_err)
     }
     pub fn remove_download(&self, id: String) -> Result<(), LyttFfiError> {

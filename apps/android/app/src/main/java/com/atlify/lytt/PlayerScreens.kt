@@ -168,6 +168,7 @@ fun MiniPlayerBar(
 @Composable
 fun NowPlayingScreen(
     playback: PlaybackState,
+    onRemoveDownload: (Track) -> Unit,
     onBack: () -> Unit,
     onOpenQueue: () -> Unit,
     onToggleListened: (Track) -> Unit,
@@ -243,7 +244,7 @@ fun NowPlayingScreen(
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (track.copyInfo != null) {
-                    TextMMD(track.copyInfo.label, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                    AudioLocation(track.copyInfo)
                 } else if (track.isMusic && track.album.isNotBlank()) {
                     TextMMD(
                         track.album,
@@ -268,7 +269,7 @@ fun NowPlayingScreen(
                     valueRange = 0f..duration.toFloat(),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Spacer(Modifier.height(4.dp))
+                StreamBufferStrip(track.copyInfo)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -387,7 +388,7 @@ fun NowPlayingScreen(
                 }
                 if (track.copyInfo != null) {
                     Spacer(Modifier.height(12.dp))
-                    OfflineButton(track, inPlayer = true)
+                    OfflineButton(track, inPlayer = true, onRemove = { onRemoveDownload(track) })
                 }
             }
         }

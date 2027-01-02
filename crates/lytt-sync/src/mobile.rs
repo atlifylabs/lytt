@@ -11,7 +11,7 @@ use serde::Serialize;
 use std::{
     collections::HashSet,
     fs::File,
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -267,10 +267,10 @@ impl Library {
         }
         let sources: Vec<_> = local
             .iter()
-            .filter(|(_, t)| enabled && t.relative.is_some())
+            .filter(|(_, t)| t.relative.is_some())
             .map(|(path, t)| {
                 serde_json::json!({
-                    "path": path, "id": t.id, "backed_up": confirmed.contains(&t.id)
+                    "path": path, "id": t.id, "size": t.size, "backed_up": confirmed.contains(&t.id)
                 })
             })
             .collect();
@@ -312,17 +312,41 @@ impl Library {
     }
 
     pub fn save(&self, node: &LyttSyncNode, rt: Arc<Runtime>, id: &str) -> Result<()> {
+        self.save_with_progress(node, rt, id, |_, _| {})
+    }
+    pub fn save_with_progress(
+        &self,
+        node: &LyttSyncNode,
+        rt: Arc<Runtime>,
+        id: &str,
+        mut report: impl FnMut(u64, u64),
+    ) -> Result<()> {
         let t = self.lookup(id)?;
         let dest = self.saved(&t);
         let dir = dest.parent().context("offline directory")?;
         std::fs::create_dir_all(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         let mut input = self.open(node, rt, id)?;
-        ensure!(io::copy(&mut input.0, &mut tmp)? == t.size);
-        let digest = blake3::Hasher::new()
-            .update_reader(tmp.reopen()?)?
-            .finalize();
-        ensure!(digest.to_hex().as_str() == t.id, "download changed");
+        let mut bytes = vec![0; 128 * 1024];
+        let mut hash = blake3::Hasher::new();
+        let mut done = 0;
+        let mut last = 0;
+        while done < t.size {
+            let n = input.0.read(&mut bytes)?;
+            ensure!(n > 0 && done + n as u64 <= t.size, "incomplete download");
+            tmp.write_all(&bytes[..n])?;
+            hash.update(&bytes[..n]);
+            done += n as u64;
+            let step = 20 * done / t.size;
+            if step != last {
+                report(done, t.size);
+                last = step;
+            }
+        }
+        ensure!(
+            hash.finalize().to_hex().as_str() == t.id,
+            "download changed"
+        );
         tmp.as_file().sync_all()?;
         tmp.persist_noclobber(dest)?;
         Ok(())

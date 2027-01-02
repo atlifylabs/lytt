@@ -5,6 +5,7 @@ use crate::{
     row::Picture,
 };
 use atlify_heim::files::Source;
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
@@ -19,6 +20,10 @@ use gpui_kit::*;
 use lytt_core::{Episode, EpisodeId};
 use rand::seq::SliceRandom;
 use std::collections::HashMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Filter {
@@ -26,9 +31,10 @@ pub enum Filter {
     Offline,
     Liked,
     Recent,
+    InProgress,
 }
 
-fn time(ms: u64) -> String {
+pub(crate) fn time(ms: u64) -> String {
     let seconds = ms / 1000;
     if seconds < 3600 {
         format!("{}:{:02}", seconds / 60, seconds % 60)
@@ -56,11 +62,19 @@ impl Lytt {
         }
         let played = |e: &Episode| e.library.played_ms.max(e.library.phone_update_ms);
         rows.retain(|e| {
+            if self
+                .selection
+                .category()
+                .is_some_and(|kind| e.audio_category() != kind)
+            {
+                return false;
+            }
             let matches = match self.filter {
                 Filter::All => true,
                 Filter::Liked => e.library.liked,
                 Filter::Offline => e.local_path.as_ref().is_some_and(|p| p.is_file()),
                 Filter::Recent => played(e) > 0,
+                Filter::InProgress => e.resume_ms() > 0,
             };
             matches
                 && (self.query.is_empty()
@@ -134,13 +148,15 @@ impl Lytt {
 
     pub(crate) fn save_offline(&mut self, e: Episode, window: &mut Window, cx: &mut Context<Self>) {
         let id = e.id;
-        if !self.downloading.insert(id) {
+        if self.downloading.contains_key(&id) {
             return;
         }
+        let progress = Arc::new(AtomicUsize::new(0));
+        self.downloading.insert(id, progress.clone());
         cx.notify();
         let catalog = self.player.catalog.clone();
         cx.spawn_in(window,async move|this,cx|{
-            let success=cx.background_executor().spawn(async move{catalog.download(&e).is_ok()}).await;
+            let success=cx.background_executor().spawn(async move{catalog.download(&e,|pct|progress.store(pct,Ordering::Relaxed)).is_ok()}).await;
             let _=this.update_in(cx,|this,window,cx|{
                 this.downloading.remove(&id);
                 if !success{
@@ -149,6 +165,35 @@ impl Lytt {
                 cx.notify();
             });
         }).detach();
+    }
+
+    fn backup_one(&mut self, id: EpisodeId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.backing_up.insert(id) {
+            return;
+        }
+        let catalog = self.player.catalog.clone();
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let ok = cx
+                .background_executor()
+                .spawn(async move { catalog.backup_one(id).is_ok() })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.backing_up.remove(&id);
+                if !ok {
+                    window.push_notification(
+                        Notification::new()
+                            .message(
+                                "Couldn’t back up this track. Check Heim storage and connection.",
+                            )
+                            .with_type(NotificationType::Error),
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn play_list(&mut self, start: Option<EpisodeId>, shuffle: bool, cx: &mut Context<Self>) {
@@ -252,12 +297,17 @@ impl Lytt {
             actions.push(self.play_all(true, cx));
             actions.push(self.play_all(false, cx));
         }
-        let title = if queue { "Queue" } else { "Library" };
+        let title = match self.selection {
+            Selection::Audiobooks => "Audiobooks",
+            Selection::Podcasts => "Podcasts",
+            Selection::Queue => "Queue",
+            _ => "Music",
+        };
         let subtitle = if self.episodes.is_empty() {
             if queue {
                 "Your listening order".into()
             } else {
-                "Your music and podcasts".into()
+                "On this computer and your connected devices".into()
             }
         } else {
             let secs: u64 = self
@@ -275,37 +325,17 @@ impl Lytt {
             .size_full()
             .child(self.plain_header(title, subtitle, actions, cx));
         if !queue {
-            let (busy, failed) = self.download_counts;
-            if busy + failed > 0 {
-                let text = match (busy, failed) {
-                    (0, n) => format!("{n} failed · Review downloads"),
-                    (n, 0) => format!("Downloading {n} · View progress"),
-                    (n, m) => format!("Downloading {n} · {m} failed · Review downloads"),
-                };
-                page = page.child(
-                    h_flex().px_6().pt_2().child(
-                        Button::new("show-transfers")
-                            .small()
-                            .ghost()
-                            .label(text)
-                            .icon(icon(if failed > 0 {
-                                I::CircleAlert
-                            } else {
-                                I::ArrowDownToLine
-                            }))
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.select(Selection::Phone, cx)),
-                            ),
-                    ),
-                );
-            }
             let mut filters = h_flex().px_6().py_3().gap_1();
             for (name, filter) in [
                 ("All", Filter::All),
                 ("Offline", Filter::Offline),
                 ("Liked", Filter::Liked),
                 ("Recent", Filter::Recent),
+                ("In progress", Filter::InProgress),
             ] {
+                if filter == Filter::InProgress && self.selection == Selection::Music {
+                    continue;
+                }
                 let btn = Button::new(name).small().label(name);
                 filters = filters.child(
                     (if self.filter == filter {
@@ -364,7 +394,8 @@ impl Lytt {
         let liked = e.library.liked;
         let queued = self.player.queue.contains(&id);
         let queue = self.selection == Selection::Queue;
-        let busy = self.downloading.contains(&id);
+        let progress = self.downloading.get(&id).map(|p| p.load(Ordering::Relaxed));
+        let busy = progress.is_some();
         let duration = e
             .duration_secs
             .map(|v| time(v as u64 * 1000))
@@ -379,10 +410,22 @@ impl Lytt {
         } else {
             by.to_string()
         };
+        let save_to_home =
+            availability.local && !e.library.stored && self.player.catalog.home.enabled();
+        let uploading = self.backing_up.contains(&id);
         let right = h_flex()
             .flex_none()
             .gap_1()
-            .child(
+            .when(save_to_home, |r| r.child(
+                Button::new(("backup",key)).ghost().small().icon(icon(if uploading { I::Clock } else { I::Home }))
+                    .disabled(uploading).tooltip(if uploading {"Backing up…"} else {"Back up to Heim"})
+                    .on_click(cx.listener(move |this,_,window,cx| this.backup_one(id,window,cx)))))
+            .when_some(progress, |row, percent| row.child(
+                h_flex().w(px(116.)).gap_1p5().text_xs()
+                .child(Progress::new(("save-progress",key)).w(px(70.)).small().value(percent as f32))
+                .child(format!("{percent}%"))
+            ))
+            .when(!save_to_home && !busy, |r| r.child(
                 h_flex()
                     .w(px(116.))
                     .gap_1p5()
@@ -390,7 +433,7 @@ impl Lytt {
                     .text_color(t.muted_foreground)
                     .child(icon(symbol).size_4())
                     .child(source),
-            )
+            ))
             .child(
                 div()
                     .w(px(48.))
@@ -412,7 +455,7 @@ impl Lytt {
                                 .icon(icon(if busy { I::Clock } else { I::ArrowDownToLine }))
                                 .disabled(busy)
                                 .tooltip(if busy {
-                                    "Saving…"
+                                    "Downloading for offline"
                                 } else {
                                     "Download for offline"
                                 })
@@ -527,6 +570,10 @@ impl Lytt {
     }
 
     pub fn now_playing(&self, cx: &Context<Self>) -> AnyElement {
+        if let Some(player) = self.phone_player(cx) {
+            return player;
+        }
+        let offer = self.offer_button(cx);
         let t = cx.theme();
         let current = self.player.current.as_ref();
         let view = &self.player.view;
@@ -648,13 +695,14 @@ impl Lytt {
                                     .truncate()
                                     .child(title),
                             )
-                            .child(
+                            .child(offer.unwrap_or_else(|| {
                                 div()
                                     .text_xs()
                                     .text_color(t.muted_foreground)
                                     .truncate()
-                                    .child(status),
-                            ),
+                                    .child(status)
+                                    .into_any_element()
+                            })),
                     ),
             )
             .child(

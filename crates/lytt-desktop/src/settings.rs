@@ -122,9 +122,12 @@ impl Lytt {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Settings"),
                     )
-                    .child(iroh_section)
-                    .child(self.home_panel.clone())
                     .child(self.audio_panel.clone())
+                    .child(row("Back up all to Heim",
+                        "Save all downloads and imports when audio sync is enabled. Turn off to choose individual tracks. Check available storage in Heim first.",
+                        toggle("heim-all", settings.backup_all == Some(true), |s, on| s.backup_all = Some(on)), false, cx))
+                    .child(self.home_panel.clone())
+                    .child(iroh_section)
                     .child(section("File names", cx).child(row(
                         "Date in front of episode titles",
                         "Titles become “2026-11-14 Episode name”, which keeps a show in \

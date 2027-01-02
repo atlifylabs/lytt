@@ -140,6 +140,7 @@ private sealed interface Screen {
     data object BookFilterSort : Screen
     data class GroupDetail(val kind: GroupKind, val title: String) : Screen
     data class PlaylistDetail(val name: String) : Screen
+    data class ConfirmAudio(val track: Track, val source: BackupSource?) : Screen
     data class TrackActions(val path: String, val queueIndex: Int? = null) : Screen
     data class PickPlaylist(val trackPaths: List<String>, val subtitle: String) : Screen
     data class AddTracksToPlaylist(val playlistName: String) : Screen
@@ -241,14 +242,34 @@ fun MusicApp(
     val current = stack.last()
     BackHandler(enabled = stack.size > 1) { pop() }
 
+    val app = LocalContext.current.applicationContext
     // Full-screen push screens (zero dim scrims, zero floating modals, instant e-ink redraw).
     when (current) {
+        is Screen.ConfirmAudio -> {
+            val source = current.source
+            val track = current.track
+            ConfirmScreen(
+                title = if (source == null) "Remove download?" else "Back up to Heim?",
+                message = if (source == null)
+                    "Remove this phone’s copy of “${track.title}”? It stays in your library. You’ll need a connection to play it again."
+                else "Save “${track.title}” with its tags and artwork on your home. The backup stays on Heim if you delete the phone copy.",
+                actionLabel = if (source == null) "Remove" else "Back up",
+                onBack = { pop() },
+                onConfirm = {
+                    if (source != null) SharedAudio.backup(app, source)
+                    else SharedAudio.changeDownload(app, track)
+                    pop()
+                },
+            )
+            return
+        }
         Screen.NowPlaying -> {
             if (playback.currentTrack == null) {
                 pop()
             } else {
                 NowPlayingScreen(
                     playback = playback,
+                    onRemoveDownload = { push(Screen.ConfirmAudio(it, null)) },
                     onBack = { pop() },
                     onOpenQueue = { push(Screen.Queue) },
                     onToggleListened = onToggleListened,
@@ -362,6 +383,7 @@ fun MusicApp(
             } else {
                 TrackActionsScreen(
                     track = track,
+                    onConfirmAudio = { push(Screen.ConfirmAudio(track, it)) },
                     onBack = { pop() },
                     onPlayNext = if (qIdx == null) {
                         {
@@ -758,7 +780,30 @@ fun MusicApp(
 
         // Mini-player bar + persistent 3-tab bottom bar (single crisp 2px structural rule each)
         val playingTrack = playback.currentTrack
-        if (playingTrack != null) {
+        val remote by SharedAudio.peer.collectAsState()
+        val sources by SharedAudio.sources.collectAsState()
+        val handedOff by SharedAudio.handedOff.collectAsState()
+        val handoff = remote?.takeIf {
+            !playback.isPlaying && (it.playing || it.offered || it.id == handedOff || playingTrack == null)
+        }
+        val match = remember(handoff?.id, tracks, sources) {
+            handoff?.let { p -> tracks.firstOrNull { SharedAudio.idOf(it) == p.id } }
+        }
+        if (handoff != null && match != null) {
+            val busy by SharedAudio.takingOver.collectAsState()
+            SolidRule()
+            Row(Modifier.fillMaxWidth().heightIn(min = 68.dp).padding(horizontal = Gutter),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.weight(1f)) {
+                    TextMMD(match.title, style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    TextMMD("Computer · ${LibraryLogic.formatDuration(handoff.position)}", style = MaterialTheme.typography.bodySmall)
+                }
+                SecondaryButton(if (busy) "Connecting…" else "Continue here", Modifier, enabled = !busy) {
+                    SharedAudio.continueHere(app, match, handoff.id)
+                }
+            }
+        } else if (playingTrack != null) {
             SolidRule()
             MiniPlayerBar(
                 track = playingTrack,
@@ -1567,57 +1612,38 @@ private fun PlaylistDetailScreen(
 /* ---- Fixed-Height Rows (Follow the Lines: exact 72dp in all modes) --------- */
 
 @Composable
-private fun BackupAction(track: Track) {
+private fun BackupAction(track: Track, onConfirm: (BackupSource) -> Unit) {
     val sources by SharedAudio.sources.collectAsState()
     val source = sources[track.path] ?: return
+    val revision by SharedAudio.revision.collectAsState()
+    val context = LocalContext.current
+    if (!remember(revision) { SharedAudio.enabled(context) }) return
     val pending by SharedAudio.pending.collectAsState()
     val busy = source.id in pending
-    val context = LocalContext.current
-    var confirm by remember(source.id) { mutableStateOf(false) }
     val label = when {
         source.backedUp -> "Backed up to Heim"
         busy -> "Backing up…"
         else -> "Back up to Heim"
     }
     ActionRow(if (source.backedUp) Icons.Filled.CheckCircle else Icons.Filled.Upload, label) {
-        if (!busy && !source.backedUp) confirm = true
+        if (!busy && !source.backedUp) onConfirm(source)
     }
     DottedDivider()
-    if (confirm) {
-        val palette = LocalEinkPalette.current
-        val shape = RoundedCornerShape(8.dp)
-        androidx.compose.material3.AlertDialog(
-            onDismissRequest = { confirm = false },
-            modifier = Modifier.border(1.dp, palette.ink, shape),
-            shape = shape,
-            containerColor = palette.canvas,
-            titleContentColor = palette.ink, textContentColor = palette.ink,
-            title = { TextMMD("Back up to Heim?") },
-            text = { TextMMD("Save “${track.title}” with its tags and artwork on your home. The backup stays on Heim if you delete the phone copy.") },
-            confirmButton = {
-                androidx.compose.material3.TextButton(onClick = {
-                    confirm = false
-                    SharedAudio.backup(context, source)
-                }) { TextMMD("Back up", color = palette.ink) }
-            },
-            dismissButton = {
-                androidx.compose.material3.TextButton(onClick = { confirm = false }) { TextMMD("Cancel", color = palette.ink) }
-            }
-        )
-    }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun OfflineButton(track: Track, inPlayer: Boolean = false) {
+internal fun OfflineButton(track: Track, inPlayer: Boolean = false, onRemove: () -> Unit) {
     val copy = track.copyInfo ?: return
     val context = LocalContext.current
     val pending by SharedAudio.pending.collectAsState()
+    val progress by SharedAudio.progress.collectAsState()
     val busy = copy.id in pending
-    var confirm by remember(copy.id, copy.downloaded) { mutableStateOf(false) }
+    if (busy && !copy.downloaded) {
+        DownloadProgress(progress[copy.id] ?: 0)
+        return
+    }
     val title = when {
-        busy && copy.downloaded -> "Removing…"
-        busy -> "Saving…"
+        busy -> "Removing…"
         copy.downloaded -> "Remove download"
         !copy.available -> copy.label
         else -> "Download for offline"
@@ -1627,7 +1653,7 @@ internal fun OfflineButton(track: Track, inPlayer: Boolean = false) {
             busy -> Unit
             copy.downloaded && !copy.computer && !copy.backedUp ->
                 SharedAudio.notify(context, "Reconnect your computer to check for another copy.")
-            copy.downloaded -> confirm = true
+            copy.downloaded -> onRemove()
             !copy.available -> SharedAudio.notify(context, "Connect your computer or Heim first.")
             else -> SharedAudio.changeDownload(context, track)
         }
@@ -1637,28 +1663,6 @@ internal fun OfflineButton(track: Track, inPlayer: Boolean = false) {
         SecondaryButton(title, Modifier.fillMaxWidth(), enabled = !busy, onClick = action)
     } else {
         ActionRow(icon, title, onClick = action)
-    }
-    if (confirm) {
-        val palette = LocalEinkPalette.current
-        val shape = RoundedCornerShape(8.dp)
-        androidx.compose.material3.AlertDialog(
-            onDismissRequest = { confirm = false },
-            modifier = Modifier.border(1.dp, palette.ink, shape),
-            shape = shape,
-            containerColor = palette.canvas,
-            titleContentColor = palette.ink, textContentColor = palette.ink,
-            title = { TextMMD("Remove download?") },
-            text = { TextMMD("Remove this phone’s copy of “${track.title}”? It stays in your library. You’ll need a connection to play it again.") },
-            confirmButton = {
-                androidx.compose.material3.TextButton(onClick = {
-                    confirm = false
-                    SharedAudio.changeDownload(context, track)
-                }) { TextMMD("Remove", color = palette.ink) }
-            },
-            dismissButton = {
-                androidx.compose.material3.TextButton(onClick = { confirm = false }) { TextMMD("Cancel", color = palette.ink) }
-            }
-        )
     }
 }
 
@@ -1684,8 +1688,7 @@ private fun CleanTrackRow(
                     style = MaterialTheme.typography.titleMedium, maxLines = 1,
                     fontWeight = if (playing) FontWeight.Bold else FontWeight.Medium,
                     overflow = TextOverflow.Ellipsis)
-                TextMMD(listOf(track.copyInfo.label, track.subtitleLabel).filter(String::isNotBlank).joinToString(" · "),
-                    style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                AudioLocation(track.copyInfo, track.subtitleLabel)
             }
             TextMMD(
                 LibraryLogic.formatDuration(track.durationMs),
@@ -2044,6 +2047,7 @@ private fun FilterSortScreen(
 @Composable
 private fun TrackActionsScreen(
     track: Track,
+    onConfirmAudio: (BackupSource?) -> Unit,
     onBack: () -> Unit,
     onPlayNext: (() -> Unit)? = null,
     onAddToQueue: (() -> Unit)? = null,
@@ -2077,10 +2081,10 @@ private fun TrackActionsScreen(
         DottedDivider(inset = 0.dp)
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             if (track.copyInfo != null) {
-                OfflineButton(track)
+                OfflineButton(track, onRemove = { onConfirmAudio(null) })
                 DottedDivider()
             } else {
-                BackupAction(track)
+                BackupAction(track, onConfirmAudio)
             }
             if (onRemoveFromQueue != null) {
                 ActionRow(Icons.Filled.PlaylistRemove, "Remove from queue", onClick = onRemoveFromQueue)
@@ -2325,7 +2329,7 @@ private fun TextEntryScreen(
 }
 
 @Composable
-private fun ConfirmScreen(
+internal fun ConfirmScreen(
     title: String,
     message: String,
     actionLabel: String,
@@ -2335,7 +2339,7 @@ private fun ConfirmScreen(
     Column(Modifier.fillMaxSize().background(LocalEinkPalette.current.canvas)) {
         AppBar(title, onBack = onBack)
         Column(
-            Modifier.weight(1f).fillMaxWidth().padding(24.dp),
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -2385,7 +2389,16 @@ private fun SettingsScreen(
                 onClick = onOpenDesktopSync,
             )
             val home by LyttHome.state.collectAsState()
-            SettingsNavRow(title = "Heim", detail = home.status, onClick = onHome)
+            val context = LocalContext.current
+            val revision by SharedAudio.revision.collectAsState()
+            val audioOn = remember(revision) { SharedAudio.enabled(context) }
+            val active = listOfNotNull("Audio".takeIf { audioOn }, "Progress".takeIf { home.enabled })
+            SettingsNavRow(title = "Heim", detail = active.joinToString(" · ").ifBlank { "Set up or manage sync" }, onClick = onHome)
+            var cellular by remember { mutableStateOf(AudioPolicy.cellular(context)) }
+            SettingsSwitchRow("Stream on cellular", cellular) {
+                AudioPolicy.setCellular(context, it)
+                cellular = it
+            }
             Column(
                 Modifier
                     .fillMaxWidth()

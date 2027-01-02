@@ -201,6 +201,11 @@ class LyttSyncService : Service() {
             while (true) {
                 delay(1000L)
                 refreshSnapshot()
+                if (_syncState.value.connectedCount > 0) {
+                    kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+                        node?.let { active -> runCatching { SharedAudio.publishPlayer(active) } }
+                    }
+                }
             }
         }
     }

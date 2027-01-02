@@ -73,6 +73,7 @@ fn backup_is_not_visible_while_awaiting_acknowledgement() -> Result<()> {
     let stamp = file_stamp(row.local_path.as_deref().unwrap())?;
     let digest = blake3::hash(&wav).to_hex();
     let info = TrackInfo {
+        category: 0,
         title: "Test",
         artist: "",
         secs: Some(18),
@@ -191,7 +192,13 @@ fn import_backup_stream_keep_and_reopen_offline() -> Result<()> {
     assert_eq!(audio.read_at(0, 4)?, b"RIFF");
     assert_eq!(audio.read_at(1_350_000, 20)?, [0; 20]);
     assert!(!saved.exists());
-    app.save(&phone, rt.clone(), key)?;
+    let mut updates = Vec::new();
+    app.save_with_progress(&phone, rt.clone(), key, |done, total| {
+        assert_eq!(total, wav.len() as u64);
+        updates.push(done);
+    })?;
+    assert!(updates.len() > 1 && updates.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!(updates.last().copied(), Some(wav.len() as u64));
     assert_eq!(std::fs::read(saved)?, wav);
     let db = root.join("second.db");
     let b = Store::open(&db)?;
@@ -237,7 +244,12 @@ fn import_backup_stream_keep_and_reopen_offline() -> Result<()> {
         .expect("seek in silent WAV fixture");
     assert_eq!(decoder.next(), Some(0.0));
     drop(decoder);
-    from_home(&dest, rt.clone(), &raw)?.keep(&root.join("offline"), &b, &e)?;
+    let mut percent = 0;
+    from_home(&dest, rt.clone(), &raw)?.keep(&root.join("offline"), &b, &e, |value| {
+        assert!(value >= percent);
+        percent = value;
+    })?;
+    assert_eq!(percent, 100);
     b.set_liked(e.id, true)?;
     b.save_position(e.id, 3500, 7000)?;
     b.save_position(e.id, 0, 6999)?;

@@ -139,6 +139,18 @@ pub enum WireRequest {
         offset: u32,
         revision: Option<[u8; 32]>,
     },
+    /// Only a paired player may read the current position or claim the
+    /// exact track the listener chose. This never starts remote playback.
+    Playback { claim: Option<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Playing {
+    pub id: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub playing: bool,
+    pub offered: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +208,7 @@ pub enum WireResponse {
     },
     /// Page zero already matches the requester's last complete snapshot.
     CatalogUnchanged,
+    Playback(Option<Playing>),
 }
 
 pub fn encode(msg: &SyncMessage) -> Result<Vec<u8>, ProtoError> {

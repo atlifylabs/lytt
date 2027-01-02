@@ -121,6 +121,18 @@ class MainActivity : ComponentActivity() {
                     reloadAll()
                 }
             }
+            LaunchedEffect(resumed, hasPermission, syncState.connectedCount) {
+                if (resumed && hasPermission && syncState.connectedCount > 0) {
+                    try {
+                        while (true) {
+                            SharedAudio.pollPlayer(applicationContext)
+                            kotlinx.coroutines.delay(3_000L)
+                        }
+                    } finally {
+                        SharedAudio.peer.value = null
+                    }
+                }
+            }
             val shared by SharedAudio.cards.collectAsState()
             val revision by SharedAudio.revision.collectAsState()
             LaunchedEffect(shared) {

@@ -187,6 +187,7 @@ pub struct LibraryState {
     pub phone_update_ms: u64,
     pub phone_position_ms: u64,
     pub audio_id: Option<String>,
+    pub category: Option<u8>,
     pub stored: bool,
     pub file_stamp: Option<String>,
 }
@@ -211,9 +212,34 @@ impl Episode {
         !self.listened && self.playback_pos_secs > 0
     }
 
+    /// Same categories as the phone catalog and Heim manifests.
+    pub fn audio_category(&self) -> u8 {
+        if let Some(category) = self.library.category {
+            return category;
+        }
+        for path in self
+            .device_path
+            .as_deref()
+            .into_iter()
+            .chain(self.local_path.as_deref().and_then(|p| p.to_str()))
+        {
+            let path = path.replace('\\', "/").to_lowercase();
+            if path.ends_with(".m4b") || path.split('/').any(|d| d == "audiobooks") {
+                return 2;
+            }
+            if path.split('/').any(|d| d == "podcasts") {
+                return 1;
+            }
+        }
+        u8::from(self.is_podcast_like())
+    }
+
     /// True for podcasts, talk shows, YouTube episodes, and audiobooks
     /// (as opposed to music tracks played on repeat).
     pub fn is_podcast_like(&self) -> bool {
+        if let Some(category) = self.library.category {
+            return category != 0;
+        }
         if let Some(path) = self.device_path.as_deref() {
             if path.contains("/Podcasts/") || path.contains("/Audiobooks/") {
                 return true;
@@ -341,6 +367,9 @@ pub struct Settings {
     pub device_categories: bool,
     /// Keep downloads after transfer. Explicit offline copies always stay.
     pub keep_local_copy: bool,
+    /// Independent of access to previously backed up audio.
+    #[serde(default)]
+    pub backup_all: Option<bool>,
     /// Send to the phone as soon as a download finishes, or as soon as the
     /// phone is plugged in.
     #[serde(default = "legacy_auto_send")]
@@ -369,6 +398,7 @@ impl Default for Settings {
             device_subfolders: true,
             device_categories: true,
             keep_local_copy: true,
+            backup_all: Some(false),
             auto_send: false,
             date_prefix_titles: false,
             skip_shorts: true,

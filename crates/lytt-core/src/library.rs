@@ -11,9 +11,11 @@ use tempfile::NamedTempFile;
 
 pub fn audio_ext(path: &Path) -> Option<&str> {
     let ext = path.extension()?.to_str()?;
-    ["mp3", "m4a", "aac", "wav", "ogg", "flac", "mp4", "alac"]
-        .into_iter()
-        .find(|k| ext.eq_ignore_ascii_case(k))
+    [
+        "mp3", "m4a", "m4b", "aac", "wav", "ogg", "flac", "mp4", "alac",
+    ]
+    .into_iter()
+    .find(|k| ext.eq_ignore_ascii_case(k))
 }
 pub fn file_stamp(path: &Path) -> Result<String> {
     let m = path.metadata()?;
@@ -31,6 +33,7 @@ pub struct TrackInfo<'a> {
     pub secs: Option<u32>,
     pub size: u64,
     pub digest: &'a str,
+    pub category: u8,
 }
 
 /// The source path is never sent to another machine. A downloaded name is
@@ -44,9 +47,15 @@ impl Store {
     pub fn library(&self) -> Result<Vec<Episode>> {
         self.query_episodes(
             "WHERE e.local_path IS NOT NULL OR e.device_path IS NOT NULL OR e.audio_id IS NOT NULL
-            ORDER BY COALESCE(e.downloaded_at,e.sent_at,e.created_at) DESC,e.id DESC",
+            ORDER BY e.created_at DESC,e.id DESC",
             [],
         )
+    }
+    pub fn unclassified_backups(&self) -> Result<Vec<Vec<u8>>> {
+        let db = self.conn();
+        let mut q = db.prepare("SELECT body FROM audio_files WHERE digest IN (SELECT audio_id FROM episodes WHERE audio_kind IS NULL) AND confirmed=1")?;
+        Ok(q.query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
     }
     pub fn download_counts(&self) -> Result<(usize, usize)> {
         Ok(self.conn().query_row("SELECT count(*) FILTER (WHERE state IN ('queued','downloading','processing')), count(*) FILTER (WHERE state='failed') FROM episodes",[], |r|Ok((r.get(0)?,r.get(1)?)))?)
@@ -168,6 +177,22 @@ impl Store {
             secs: Some(info.duration_secs),
             size,
             digest: hash.as_str(),
+            category: if ext == "m4b"
+                || source
+                    .ancestors()
+                    .filter_map(Path::file_name)
+                    .any(|v| v.eq_ignore_ascii_case("Audiobooks"))
+            {
+                2
+            } else if source
+                .ancestors()
+                .filter_map(Path::file_name)
+                .any(|v| v.eq_ignore_ascii_case("Podcasts"))
+            {
+                1
+            } else {
+                0
+            },
         };
         self.keep_file(tmp, ext, &track, None)
     }
@@ -233,11 +258,15 @@ fn insert_missing(tx: &rusqlite::Transaction<'_>, t: &TrackInfo<'_>) -> Result<E
         )
         .optional()?
     {
+        tx.execute(
+            "UPDATE episodes SET audio_kind=? WHERE id=? AND audio_kind IS NULL",
+            params![t.category, id],
+        )?;
         return Ok(id);
     }
     tx.execute(
-        "INSERT INTO episodes(guid,title,artist,duration_secs,size_bytes,audio_id,created_at)
-        VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        "INSERT INTO episodes(guid,title,artist,duration_secs,size_bytes,audio_id,created_at,audio_kind)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         params![
             format!("audio:{}", t.digest),
             t.title,
@@ -245,7 +274,8 @@ fn insert_missing(tx: &rusqlite::Transaction<'_>, t: &TrackInfo<'_>) -> Result<E
             t.secs,
             t.size,
             t.digest,
-            now()
+            now(),
+            t.category
         ],
     )?;
     Ok(tx.last_insert_rowid())
@@ -314,16 +344,35 @@ mod tests {
             secs: None,
             size: 5,
             digest: "abc",
+            category: 2,
         };
         db.remember_backup(&track, b"manifest", None)?;
         let ep = db.library()?.pop().unwrap();
         assert!(ep.local_path.is_none() && ep.library.stored);
+        assert_eq!(ep.audio_category(), 2);
+        let other = TrackInfo {
+            category: 1,
+            digest: "second",
+            title: "Podcast",
+            ..track
+        };
+        db.remember_backup(&other, b"other", None)?;
+        let order = || {
+            db.library()
+                .unwrap()
+                .into_iter()
+                .map(|t| (t.id, t.audio_category()))
+                .collect::<Vec<_>>()
+        };
+        let before = order();
+        assert_eq!(before[0].1, 1);
         fs::write(dir.path().join("Test.mp3"), b"original")?;
         let t = staging(dir.path())?;
         assert!(db.keep_file(t, "mp3", &track, Some(ep.id)).is_err());
         let mut t = staging(dir.path())?;
         io::Write::write_all(&mut t, b"audio")?;
         db.keep_file(t, "mp3", &track, Some(ep.id))?;
+        assert_eq!(order(), before, "download must not reorder the library");
         assert!(
             db.pending_for_device()?.is_empty(),
             "saving offline must not trigger a phone transfer"

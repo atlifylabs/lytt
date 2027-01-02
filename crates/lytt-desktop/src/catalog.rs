@@ -14,7 +14,7 @@ use lytt_sync::LyttSyncNode;
 
 use std::{
     fs::File,
-    io::{self, Read, Seek},
+    io::{self, Read, Seek, Write},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -29,6 +29,7 @@ trait Metadata {
 impl Metadata for Backup {
     fn info<'a>(&'a self, digest: &'a str) -> TrackInfo<'a> {
         TrackInfo {
+            category: self.category,
             title: &self.title,
             artist: &self.artist,
             secs: self.secs,
@@ -58,14 +59,37 @@ async fn exchange(home: &Home, db: &Store) -> Result<Report> {
     Ok(report)
 }
 
+#[derive(Clone, Copy)]
+enum Upload {
+    All,
+    None,
+    Track(lytt_core::EpisodeId),
+}
+
+#[cfg(test)]
 pub(crate) async fn backup(home: &Home, db: &Store, on_connected: impl FnOnce()) -> Result<Report> {
+    sync_audio(home, db, Upload::All, on_connected).await
+}
+
+async fn sync_audio(
+    home: &Home,
+    db: &Store,
+    upload: Upload,
+    on_connected: impl FnOnce(),
+) -> Result<Report> {
     let mut report = exchange(home, db).await?;
     // Existing backups can still play if a later upload hits the quota.
     on_connected();
+    if matches!(upload, Upload::None) {
+        return Ok(report);
+    }
     let files = home.files().await?;
     let mut uploaded = 0;
     let mut failure = None;
     for e in db.library()? {
+        if matches!(upload, Upload::Track(id) if id != e.id) {
+            continue;
+        }
         let Some(path) = &e.local_path else { continue };
         let Some(ext) = library::audio_ext(path) else {
             continue;
@@ -98,7 +122,7 @@ pub(crate) async fn backup(home: &Home, db: &Store, on_connected: impl FnOnce())
                 "file changed during backup"
             );
             let entry = Backup {
-                category: u8::from(e.is_podcast_like()),
+                category: e.audio_category(),
                 title: label(&e.title),
                 artist: label(e.by()),
                 ext: ext.into(),
@@ -144,12 +168,30 @@ pub struct Track {
     digest: Option<[u8; 32]>,
 }
 impl Track {
-    pub(crate) fn keep(mut self, root: &Path, db: &Store, e: &Episode) -> Result<()> {
+    pub(crate) fn keep(
+        mut self,
+        root: &Path,
+        db: &Store,
+        e: &Episode,
+        mut progress: impl FnMut(usize),
+    ) -> Result<()> {
         ensure!(self.source != Source::Local, "already downloaded");
         let mut tmp = library::staging(root)?;
+        let mut block = vec![0; 128 * 1024];
+        let mut copied = 0;
+        while copied < self.size {
+            let n = self.input.read(&mut block)?;
+            ensure!(
+                n != 0 && copied + n as u64 <= self.size,
+                "incomplete download"
+            );
+            tmp.write_all(&block[..n])?;
+            copied += n as u64;
+            progress((copied * 100 / self.size) as usize);
+        }
         ensure!(
-            io::copy(&mut self.input, tmp.as_file_mut())? == self.size,
-            "incomplete download"
+            self.input.read(&mut block[..1])? == 0,
+            "unexpected extra audio"
         );
         let digest = blake3::Hasher::new()
             .update_reader(tmp.reopen()?)?
@@ -162,6 +204,7 @@ impl Track {
             tmp,
             &self.ext,
             &TrackInfo {
+                category: e.audio_category(),
                 title: &e.title,
                 artist: e.by(),
                 secs: e.duration_secs,
@@ -198,28 +241,57 @@ pub struct Catalog {
     node: LyttSyncNode,
     rt: Arc<Runtime>,
     last_sync: Arc<Mutex<Option<Instant>>>,
+    sync_lock: Arc<Mutex<()>>,
     phone: Arc<Mutex<Phone>>,
 }
 impl Catalog {
     pub fn new(engine: Engine, dir: &Path, node: LyttSyncNode, rt: Arc<Runtime>) -> Self {
+        let home = Home::new(&dir.join("audio"), atlify_heim::App::LyttMedia);
+        // Older desktops backed up all imports whenever audio was enabled.
+        // Preserve that choice once. New connections start with manual backup.
+        let mut settings = engine.settings();
+        if settings.backup_all.is_none() {
+            settings.backup_all = Some(home.enabled());
+            engine.update_settings(settings);
+        }
         Self {
             engine,
-            home: Home::new(&dir.join("audio"), atlify_heim::App::LyttMedia),
+            home,
             node,
             rt,
             last_sync: Default::default(),
+            sync_lock: Default::default(),
             phone: Default::default(),
         }
     }
     pub fn sync(&self) -> Result<Report> {
+        self.run_sync(if self.engine.settings().backup_all == Some(true) {
+            Upload::All
+        } else {
+            Upload::None
+        })
+    }
+    pub fn backup_one(&self, id: lytt_core::EpisodeId) -> Result<()> {
+        self.run_sync(Upload::Track(id))?;
+        ensure!(
+            self.engine.library_store().manifest(id)?.is_some(),
+            "pending backup"
+        );
+        Ok(())
+    }
+    fn run_sync(&self, upload: Upload) -> Result<Report> {
+        let _guard = self.sync_lock.lock().unwrap();
         let mut connected = false;
-        let result = self
-            .rt
-            .block_on(backup(&self.home, self.engine.library_store(), || {
+        let result = self.rt.block_on(sync_audio(
+            &self.home,
+            self.engine.library_store(),
+            upload,
+            || {
                 connected = true;
                 *self.last_sync.lock().unwrap() = Some(Instant::now());
                 self.engine.library_changed();
-            }));
+            },
+        ));
         *self.last_sync.lock().unwrap() = connected.then(Instant::now);
         self.engine.library_changed();
         result
@@ -296,11 +368,12 @@ impl Catalog {
         }
         bail!("Reconnect the player or sync Lytt audio in Settings")
     }
-    pub fn download(&self, e: &Episode) -> Result<()> {
+    pub fn download(&self, e: &Episode, progress: impl FnMut(usize)) -> Result<()> {
         self.open(e)?.keep(
             &self.engine.settings().library_dir,
             self.engine.library_store(),
             e,
+            progress,
         )?;
         let _ = self
             .engine
@@ -329,6 +402,20 @@ impl Catalog {
     pub fn follow_library(&self) {
         let catalog = self.clone();
         std::thread::spawn(move || {
+            let db = catalog.engine.library_store();
+            if let Ok(rows) = db.unclassified_backups() {
+                let mut changed = false;
+                for body in rows {
+                    if let Ok(entry) = Backup::parse(&body) {
+                        changed |= db
+                            .remember_backup(&entry.info(&entry.id()), &body, None)
+                            .is_ok();
+                    }
+                }
+                if changed {
+                    catalog.engine.library_changed();
+                }
+            }
             let mut last = vec![];
             loop {
                 if let Err(err) = catalog.refresh(&mut last) {
@@ -339,13 +426,13 @@ impl Catalog {
         });
     }
     fn refresh(&self, last: &mut Vec<(std::path::PathBuf, String)>) -> Result<()> {
+        let db = self.engine.library_store();
         if self.node.list_paired_peers().is_empty()
             && last.is_empty()
             && self.phone.lock().unwrap().endpoint.is_none()
         {
             return Ok(());
         }
-        let db = self.engine.library_store();
         let items = db.library()?;
         let paths = items
             .iter()
@@ -355,7 +442,7 @@ impl Catalog {
                     title: e.title.clone(),
                     artist: e.by().to_owned(),
                     secs: e.duration_secs,
-                    category: if e.is_podcast_like() { 1 } else { 0 },
+                    category: e.audio_category(),
                     relative: None,
                 })
             })
@@ -386,6 +473,7 @@ impl Catalog {
                         (
                             path,
                             TrackInfo {
+                                category: t.category,
                                 title: &t.title,
                                 artist: &t.artist,
                                 secs: t.secs,

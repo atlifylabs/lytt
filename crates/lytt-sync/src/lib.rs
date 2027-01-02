@@ -7,6 +7,8 @@ pub mod audio;
 pub mod heim;
 pub mod library;
 pub mod mobile;
+mod playback;
+pub use lytt_proto::Playing;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -254,6 +256,7 @@ struct LivePeer {
 }
 
 struct NodeInner {
+    playback: Mutex<playback::Live>,
     library: RwLock<library::Published>,
     remote_catalog: Mutex<Option<Arc<library::Snapshot>>>,
     data_dir: PathBuf,
@@ -513,6 +516,7 @@ impl LyttSyncNode {
 
         Ok(Self {
             inner: Arc::new(NodeInner {
+                playback: Default::default(),
                 library: Default::default(),
                 remote_catalog: Default::default(),
                 data_dir,
@@ -1356,6 +1360,12 @@ fn dispatch_request(
                         total_bytes: stats.total_bytes,
                     }
                 }
+                WireRequest::Playback { claim } => {
+                    if inner.snapshot_status().active_peer_id.as_deref() != Some(remote_id) {
+                        return WireResponse::Error("player is no longer active".into());
+                    }
+                    inner.playback.lock().unwrap().respond(claim)
+                }
                 WireRequest::ListFiles => handle_list_files(inner),
                 WireRequest::PutFile { rel_path, bytes } => {
                     handle_put_file(inner, &rel_path, &bytes)
@@ -1829,6 +1839,31 @@ mod tests {
         rt.block_on(start_local_node(&phone));
         let ticket = desktop.begin_pairing(120)?;
         rt.block_on(phone.pair_with_ticket_and_addr(&ticket.ticket, Some(addr)))?;
+        let playing = Playing {
+            id: id.clone(),
+            position_ms: 5090,
+            duration_ms: 10000,
+            playing: true,
+            offered: false,
+        };
+        assert!(!desktop.publish_playback(Some(playing.clone())));
+        assert_eq!(
+            rt.block_on(phone.peer_playback(None))?,
+            Some(playing.clone())
+        );
+        assert!(rt.block_on(phone.peer_playback(Some("other"))).is_err());
+        assert!(!desktop.publish_playback(Some(playing.clone())));
+        assert_eq!(
+            rt.block_on(phone.peer_playback(Some(id)))?,
+            Some(playing.clone())
+        );
+        assert!(desktop.publish_playback(Some(playing.clone())));
+        assert!(rt.block_on(phone.peer_playback(None))?.is_none());
+        phone.publish_playback(Some(playing.clone()));
+        rt.block_on(desktop.peer_playback(Some(id)))?;
+        let mut changed = playing;
+        changed.id = "a".repeat(64);
+        assert!(!phone.publish_playback(Some(changed)));
         let app = mobile::Library::new(&root);
         let refresh = || -> Result<serde_json::Value> {
             Ok(serde_json::from_str(&app.update(

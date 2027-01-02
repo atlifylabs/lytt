@@ -57,58 +57,25 @@ pub const ROW_HEIGHT: f32 = 68.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
-    Library,
+    Music,
+    Podcasts,
+    Audiobooks,
+    Playlists,
     Queue,
     Latest,
-    /// Everything on the phone or on its way there.
-    Phone,
+    Transfers,
     Playlist(PlaylistId),
     Feed(FeedId),
     Settings,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MediaKindFilter {
-    All,
-    Podcasts,
-    Music,
-}
-
-impl MediaKindFilter {
-    pub fn matches(self, episode: &Episode) -> bool {
+impl Selection {
+    pub fn category(self) -> Option<u8> {
         match self {
-            MediaKindFilter::All => true,
-            MediaKindFilter::Podcasts => episode.is_podcast_like(),
-            MediaKindFilter::Music => !episode.is_podcast_like(),
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            MediaKindFilter::All => "All",
-            MediaKindFilter::Podcasts => "Podcasts",
-            MediaKindFilter::Music => "Music",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlaybackFilter {
-    Any,
-    Listened,
-    InProgress,
-    Unlistened,
-}
-
-impl PlaybackFilter {
-    pub fn matches(self, episode: &Episode) -> bool {
-        match self {
-            PlaybackFilter::Any => true,
-            PlaybackFilter::Listened => episode.on_device() && episode.listened,
-            PlaybackFilter::InProgress => episode.on_device() && episode.in_progress(),
-            PlaybackFilter::Unlistened => {
-                episode.on_device() && !episode.listened && !episode.in_progress()
-            }
+            Self::Music => Some(0),
+            Self::Podcasts => Some(1),
+            Self::Audiobooks => Some(2),
+            _ => None,
         }
     }
 }
@@ -128,7 +95,9 @@ pub struct Lytt {
     pub(crate) seek: Entity<SliderState>,
     pub(crate) volume: Entity<SliderState>,
     pub(crate) imports: bool,
-    pub(crate) downloading: std::collections::HashSet<EpisodeId>,
+    pub(crate) backing_up: std::collections::HashSet<EpisodeId>,
+    pub(crate) downloading:
+        std::collections::HashMap<EpisodeId, std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     pub(crate) audio_panel: Entity<atlify_gpui::home::HomePanel>,
     dragging: bool,
     _player_tick: Task<()>,
@@ -137,8 +106,6 @@ pub struct Lytt {
     pub(crate) feeds: Vec<Feed>,
     pub(crate) playlists: Vec<Playlist>,
     pub(crate) selection: Selection,
-    pub(crate) phone_kind: MediaKindFilter,
-    pub(crate) phone_status: PlaybackFilter,
     pub(crate) episodes: Vec<Episode>,
     pub(crate) row_sizes: Rc<Vec<Size<Pixels>>>,
     pub(crate) list_scroll: VirtualListScrollHandle,
@@ -150,6 +117,7 @@ pub struct Lytt {
     pub(crate) settings: Settings,
     /// Downloaded episodes that are not on the phone yet.
     pub(crate) download_counts: (usize, usize),
+    pub(crate) handoff: crate::handoff::Handoff,
     pub(crate) sync_node: LyttSyncNode,
     pub(crate) sync_rt: Arc<tokio::runtime::Runtime>,
     pub(crate) data_dir: PathBuf,
@@ -214,7 +182,7 @@ impl Lytt {
         let audio_panel = cx.new(|cx| {
             atlify_gpui::home::HomePanel::new(
                 catalog.home.clone(),
-                "Back up all downloaded and imported tracks to Heim. Other approved devices can play them or keep a copy. Uses home storage.",
+                "Lytt audio (lytt-media) lets you play from Heim and save files there. Choose Back up all to Heim below or use the home icon on a track.",
                 move || {
                     let report = catalog.sync()?;
                     // A progress failure must leave audio available.
@@ -270,7 +238,7 @@ impl Lytt {
             cx.observe(&updater, |_, _, cx| cx.notify()),
             // A one-off download was queued: show where it went.
             cx.subscribe(&add, |this: &mut Self, _, _: &DownloadQueued, cx| {
-                this.select(Selection::Library, cx);
+                this.select(Selection::Music, cx);
             }),
             cx.observe_window_appearance(window, |this, window, cx| {
                 theme::apply(cx, this.settings.theme, Some(window));
@@ -302,6 +270,7 @@ impl Lytt {
                         next_status != this.sync_status || next_peers != this.paired_peers;
                     this.sync_status = next_status;
                     this.paired_peers = next_peers;
+                    this.update_players(cx);
 
                     if this.pairing_ticket.is_some() {
                         let expired = atlify_identity::now_epoch_ms() >= this.pairing_expires_at_ms;
@@ -314,7 +283,7 @@ impl Lytt {
                             if this.paired_peers.len() > prev_peers {
                                 window.push_notification(
                                     Notification::new()
-                                        .message("Phone paired over Iroh P2P")
+                                        .message("Phone connected")
                                         .with_type(NotificationType::Success),
                                     cx,
                                 );
@@ -325,7 +294,7 @@ impl Lytt {
                         cx.notify();
                         return;
                     }
-                    if changed {
+                    if changed || !this.downloading.is_empty() {
                         cx.notify();
                     }
                 });
@@ -377,7 +346,7 @@ impl Lytt {
         let home_panel = cx.new(|cx| {
             atlify_gpui::home::HomePanel::new(
                 home.clone(),
-                "Resume phone playback for shared tracks and matching media paths. This permission covers progress only.",
+                "Lytt progress (lytt) lets this computer resume podcasts and audiobooks from the phone. It shares positions separately from audio files.",
                 move || {
                     let (report, _) = runtime.block_on(lytt_sync::heim::sync(&home, &Default::default(), false))?;
                     apply_home_positions(&checkpoints, &home)?;
@@ -398,6 +367,7 @@ impl Lytt {
             dragging: false,
             imports: false,
             downloading: Default::default(),
+            backing_up: Default::default(),
             _player_tick: player_tick,
             settings: engine.settings(),
             device: engine.device_status(),
@@ -407,14 +377,13 @@ impl Lytt {
             feeds: engine.feeds(),
             playlists: engine.playlists(),
             engine,
-            selection: Selection::Library,
-            phone_kind: MediaKindFilter::All,
-            phone_status: PlaybackFilter::Any,
+            selection: Selection::Music,
             episodes: Vec::new(),
             row_sizes: Rc::new(Vec::new()),
             list_scroll: VirtualListScrollHandle::new(),
             progress: HashMap::new(),
             refreshing: 0,
+            handoff: Default::default(),
             sync_node,
             sync_rt,
             data_dir,
@@ -479,7 +448,11 @@ impl Lytt {
                     (None, _)
                         if matches!(
                             self.selection,
-                            Selection::Phone | Selection::Library | Selection::Queue
+                            Selection::Transfers
+                                | Selection::Music
+                                | Selection::Podcasts
+                                | Selection::Audiobooks
+                                | Selection::Queue
                         ) =>
                     {
                         self.reload_episodes()
@@ -542,39 +515,31 @@ impl Lytt {
 
     pub(crate) fn reload_episodes(&mut self) {
         self.episodes = match self.selection {
-            Selection::Library | Selection::Queue => self.library_items(),
+            Selection::Music | Selection::Podcasts | Selection::Audiobooks | Selection::Queue => {
+                self.library_items()
+            }
             Selection::Latest => self.engine.latest(200),
-            Selection::Phone => self
+            Selection::Transfers => self
                 .engine
                 .taken()
                 .into_iter()
-                .filter(|e| self.phone_kind.matches(e) && self.phone_status.matches(e))
+                .filter(|e| {
+                    matches!(
+                        e.state,
+                        EpisodeState::Queued
+                            | EpisodeState::Downloading
+                            | EpisodeState::Processing
+                            | EpisodeState::Failed
+                    )
+                })
                 .collect(),
             Selection::Playlist(id) => self.engine.playlist_episodes(id),
             Selection::Feed(id) => self.engine.episodes_for_feed(id),
-            Selection::Settings => Vec::new(),
+            Selection::Settings | Selection::Playlists => Vec::new(),
         };
         if self.row_sizes.len() != self.episodes.len() {
             self.row_sizes = Rc::new(vec![size(px(100.), px(ROW_HEIGHT)); self.episodes.len()]);
         }
-    }
-
-    pub(crate) fn set_phone_kind(&mut self, kind: MediaKindFilter, cx: &mut Context<Self>) {
-        if self.phone_kind != kind {
-            self.phone_kind = kind;
-            self.reload_episodes();
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn toggle_phone_status(&mut self, status: PlaybackFilter, cx: &mut Context<Self>) {
-        self.phone_status = if self.phone_status == status {
-            PlaybackFilter::Any
-        } else {
-            status
-        };
-        self.reload_episodes();
-        cx.notify();
     }
 
     pub(crate) fn selected_playlist(&self) -> Option<&Playlist> {
@@ -593,7 +558,10 @@ impl Lytt {
     /// Jump straight to a screen at start-up (see `LYTT_START` in main.rs).
     pub fn start_at(&mut self, start: &str, window: &mut Window, cx: &mut Context<Self>) {
         match start {
-            "phone" | "downloads" => self.select(Selection::Phone, cx),
+            "phone" | "downloads" => self.select(Selection::Transfers, cx),
+            "podcasts" => self.select(Selection::Podcasts, cx),
+            "audiobooks" => self.select(Selection::Audiobooks, cx),
+            "playlists" => self.select(Selection::Playlists, cx),
             "settings" => self.select(Selection::Settings, cx),
             "queue" => self.select(Selection::Queue, cx),
             "discover" => self.select(Selection::Latest, cx),
@@ -623,6 +591,9 @@ impl Lytt {
         // Leaving a feed clears its "new" markers: they have been seen.
         if let Selection::Feed(id) = self.selection {
             self.engine.mark_seen(id);
+        }
+        if selection == Selection::Music && self.filter == Filter::InProgress {
+            self.filter = Filter::All;
         }
         self.selection = selection;
         self.list_scroll = VirtualListScrollHandle::new();
@@ -948,10 +919,10 @@ impl Render for Lytt {
                 this.engine.refresh_all();
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &ShowLatest, _, cx| this.select(Selection::Music, cx)))
             .on_action(
-                cx.listener(|this, _: &ShowLatest, _, cx| this.select(Selection::Library, cx)),
+                cx.listener(|this, _: &ShowPhone, _, cx| this.select(Selection::Transfers, cx)),
             )
-            .on_action(cx.listener(|this, _: &ShowPhone, _, cx| this.select(Selection::Phone, cx)))
             .on_action(
                 cx.listener(|this, _: &ShowSettings, _, cx| this.select(Selection::Settings, cx)),
             )

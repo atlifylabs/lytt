@@ -74,6 +74,10 @@ object PlaybackController {
         runOrStartService(context) { it.playContext(contextName, tracks, idx) }
     }
 
+    internal fun continueHere(context: Context, track: Track, position: Long) {
+        runOrStartService(context) { it.playContext("From computer", listOf(track), 0, position) }
+    }
+
     fun playNext(context: Context, track: Track) {
         runOrStartService(context) { it.playNextTrack(track) }
     }
@@ -248,10 +252,10 @@ class PlaybackService : Service() {
         super.onDestroy()
     }
 
-    fun playContext(contextName: String, tracks: List<Track>, startIndex: Int) {
+    fun playContext(contextName: String, tracks: List<Track>, startIndex: Int, handoff: Long? = null) {
         val tapped = tracks.getOrNull(startIndex) ?: return
         val current = PlaybackController.state.value
-        if (current.currentTrack?.path == tapped.path && mediaPlayer != null) {
+        if (handoff == null && current.currentTrack?.path == tapped.path && mediaPlayer != null) {
             // Already loaded: preserve current queue/shuffle in same context, or swap surrounding context cleanly.
             if (current.queueState.contextName != contextName) {
                 PlaybackController.updateState { st ->
@@ -289,7 +293,7 @@ class PlaybackService : Service() {
             shuffle = latest.shuffle,
         )
         PlaybackController.updateState { it.copy(queueState = next) }
-        next.currentTrack?.let { loadAndStart(it, resumeSaved = true) }
+        next.currentTrack?.let { loadAndStart(it, resumeSaved = true, handoff = handoff) }
     }
 
     fun playNextTrack(track: Track) {
@@ -559,23 +563,26 @@ class PlaybackService : Service() {
         }
     }
 
-    private fun loadAndStart(track: Track, resumeSaved: Boolean) {
+    private fun loadAndStart(track: Track, resumeSaved: Boolean, handoff: Long? = null) {
         releasePlayer()
         if (!requestAudioFocus()) return
 
-        val savedPos = if (resumeSaved && track.supportsResume) stateStore.getState(track.path).positionMs else 0L
+        val savedPos = handoff ?: if (resumeSaved && track.supportsResume) stateStore.getState(track.path).positionMs else 0L
         val mp = MediaPlayer()
         preparing = mp
         PlaybackController.updateState { it.copy(isPlaying = false, positionMs = savedPos, durationMs = track.durationMs) }
 
         fun failed() {
             if (mp !== preparing && mp !== mediaPlayer) return
+            val blocked = source?.blocked == true || (track.copyInfo != null && !java.io.File(track.path).isFile && !AudioPolicy.canStream(this))
             releasePlayer()
             stopPositionSaver()
             unregisterNoisy()
             abandonAudioFocus()
             PlaybackController.updateState { it.copy(isPlaying = false) }
-            SharedAudio.notify(applicationContext, if (track.copyInfo != null)
+            SharedAudio.notify(applicationContext, if (blocked)
+                "Connect to Wi-Fi or turn on cellular streaming in Settings."
+            else if (track.copyInfo != null)
                 "Audio unavailable. Reconnect your computer or Heim and try again." else "Couldn’t play this file.")
             updateSessionState()
             updateNotification()
@@ -589,6 +596,7 @@ class PlaybackService : Service() {
                 .build())
             val copy = track.copyInfo
             if (copy != null && !java.io.File(track.path).isFile) {
+                if (!AudioPolicy.canStream(this)) { failed(); return }
                 val stream = SharedAudio.Source(applicationContext, copy)
                 source = stream
                 mp.setDataSource(stream)
@@ -601,7 +609,8 @@ class PlaybackService : Service() {
                 mediaPlayer = mp
                 try {
                     val duration = mp.duration.toLong().coerceAtLeast(0L)
-                    val start = savedPos.takeIf { pos -> pos in 1000L until (duration - 3000L) } ?: 0L
+                    val start = if (handoff != null) handoff.coerceIn(0L, (duration - 1).coerceAtLeast(0L))
+                        else savedPos.takeIf { pos -> pos in 1000L until (duration - 3000L) } ?: 0L
                     if (start > 0L) mp.seekTo(start.toInt())
                     mp.start()
                     applySpeed(PlaybackController.state.value.speed)

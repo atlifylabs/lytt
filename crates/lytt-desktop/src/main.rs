@@ -7,6 +7,7 @@ mod catalog;
 mod content;
 mod dialogs;
 mod format;
+mod handoff;
 mod icons;
 mod iroh_peer;
 mod library;

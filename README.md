@@ -20,17 +20,17 @@ The installer above gets the published release. The screenshots and instructions
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/library-dark.png">
-  <img src="docs/library-light.png" alt="Seven tracks in Lytt on desktop. A recording is available from the phone, and A quiet morning is on both devices.">
+  <img src="docs/library-light.png" alt="The Music section in Lytt on desktop with separate views for Podcasts, Audiobooks and Playlists. One track is on an offline phone.">
 </picture>
 
 [Desktop light](docs/library-light.png) · [Desktop dark](docs/library-dark.png) · [Phone light](docs/phone-light.png) · [Phone dark](docs/phone-dark.png) · [Long press in light mode](docs/actions-light.png) · [Long press in dark mode](docs/actions-dark.png) · [Offline file model](https://github.com/atlifylabs/standards/blob/e3ac42dc1759c2d66cb4f6f025f11a53ed157707/rfcs/RFC-0005-offline-files.md)
 
 ### One library, separate downloads
 
-1. **Add something you own.** On your computer choose **Library → Import files**. Lytt copies the audio and leaves the originals untouched. On Android, open Lytt and allow access to audio. Files in Music, Podcasts and Audiobooks can join the shared library. Either player works on its own.
-2. **Pair once.** On desktop open **Connected devices & apps → Pair phone**. On the phone open **Settings → Computer → Scan desktop QR**. Keep both players open for the first refresh. Each can browse what the other has, including tracks it hasn’t downloaded. Pair only with a device you trust.
-3. **Play or download.** Play streams a remote track on demand. On your phone, long-press the track or open **Now Playing** and choose **Download for offline** below the controls. On desktop choose the down arrow. A verified download stays on that device until you choose **Remove download**. Original phone files are separate. Closing a player can make its tracks unavailable until it reconnects.
-4. **Discover on desktop.** Follow RSS feeds or use yt-dlp for audio you have permission to download. An item joins the library after download. Choose **Offline** in the phone’s filter menu or the desktop library. Desktop also has **Liked** and **Recent**. Playlists, the queue, likes and desktop player state stay local in this preview. Automatic phone transfers and playlist file exports are off.
+1. **Add something you own.** On your computer choose **Music → Import files**. Lytt copies the audio and leaves the originals untouched. On Android, open Lytt and allow access to audio. Files in Music, Podcasts and Audiobooks can join the shared library. Either player works on its own.
+2. **Pair once.** On desktop choose **Pair phone** in the sidebar. On the phone open **Settings → Computer → Scan desktop QR**. Keep both players open for the first refresh. Each can browse what the other has, including tracks it hasn’t downloaded. Pair only with a device you trust.
+3. **Play or download.** Play streams a remote track on demand. On your phone, long-press the track or open **Now Playing** and choose **Download for offline** below the controls. On desktop choose the down arrow. The bar shows bytes received. Saving an existing track keeps its place in the list. A verified download stays on that device until you choose **Remove download**. Original phone files are separate. Closing a player can make its tracks unavailable until it reconnects.
+4. **Discover on desktop.** Follow RSS feeds or use yt-dlp for audio you have permission to download. An item joins the library after download. The desktop sidebar separates **Music**, **Podcasts**, **Audiobooks** and **Playlists**. The **Transfers** view appears while a job is active or needs attention. Choose **Offline** in a listening section or the phone’s filter menu to see what’s saved here. Playlists, the queue and likes stay local. Automatic phone transfers and playlist file exports are off.
 
 | What you see | What plays |
 | --- | --- |
@@ -42,23 +42,40 @@ The installer above gets the published release. The screenshots and instructions
 
 A seek requests the relevant part of the file. The player caches up to two 512 KiB parts plus decoder buffers. Streaming doesn’t turn on automatic downloads. The catalog uses audio content to recognize the same file on two devices.
 
+On Android, **Settings → Stream on cellular** is off by default. Wi-Fi and Ethernet work without enabling it. A change of network can stop streaming at the next uncached part. The thin strip beneath the seek control shows the parts currently buffered, including gaps after a seek. A separate progress bar shows downloads. A full bar means verification is starting.
+
+### Continue on another device
+
+Keep the two paired players connected and open the track on either one. The other player shows the track and its position. Choose **Continue here** there to take over. To pause the desktop first, select **Continue on phone**, then **Continue here** on the phone. Playback always starts where you tap. An older player, a disconnected device or a track missing from the shared catalog can’t participate.
+
+This live handoff works for music as well as spoken audio. It uses your direct Lytt connection. Heim is optional. Its listening checkpoints let Windows catch up with the phone later, even when the two devices weren’t online together.
+
 ## Heim (Home) preview
+
+| Choose in Heim | What it allows |
+| --- | --- |
+| Lytt progress (`lytt`) | Save where you stopped listening to podcasts and audiobooks. No access to audio files. |
+| Lytt audio (`lytt-media`) | Back up, stream and download audio. No access to listening history. |
+
+These permissions are independent. Choose either or both. You can request both at once in Heim for Windows. The phone manages them separately.
 
 ### Lytt audio
 
 [Heim](https://github.com/atlifylabs/heim/tree/5bded9aa0fb352b098383c85baee8fd59f188466/clients) is optional. For a phone, open **Settings → Heim → Connect audio** in Lytt, review the request in Heim, then choose **Enable audio**. On desktop select **Lytt audio** when connecting the computer, approve on Android, then enable audio sync in Lytt. Progress and audio have separate permissions.
 
-On Android, enabling audio lets you stream from Heim without uploading your library. Press and hold a local track in Music, Podcasts or Audiobooks and choose **Back up to Heim** to save that track, including embedded tags and artwork. With audio enabled, each desktop sync automatically backs up as many as eight new or changed local tracks. Other approved players can stream the backup while the original device is asleep, or choose **Download for offline**.
+Enabling audio allows streaming. To back up a single local track, press and hold it on the phone and choose **Back up to Heim**, or use its home icon on desktop. A backup includes embedded tags and artwork. Other approved players can stream it even while the original device is asleep.
+
+For automatic backup, check available storage in Heim, then switch on **Back up all to Heim** in the phone’s **Settings → Heim** or on the desktop **Settings** page. Each device has its own switch. The phone shows a size estimate and backs up on Wi-Fi or Ethernet. Desktop includes downloads and imported files. Existing desktop installations with audio sync enabled keep their previous automatic backup behavior. New connections start with manual backup. Turning the switch off keeps existing backups.
 
 Files are limited to 8 GiB each. Old versions and interrupted uploads count against the home’s quota. Removing a local copy leaves Heim’s copy in place. The preview has no storage reclamation. Keep independent backups.
 
 ### Listening progress
 
-The phone saves podcast and audiobook progress, including listened status, last playback time and explicit resets. Songs start from the beginning. The desktop matches streamed and offline library tracks by audio ID. For files in Music, Podcasts or Audiobooks it also recognizes the same relative path. These progress records exclude audio, file paths, artwork, queues and playlists. Moving a path-only track changes its identity.
+The phone saves podcast and audiobook progress, including listened status, last playback time and explicit resets. Outside a live handoff, songs start from the beginning. The desktop matches streamed and offline library tracks by audio ID. For files in Music, Podcasts or Audiobooks it also recognizes the same relative path. These progress records exclude audio, file paths, artwork, queues and playlists. Moving a path-only track changes its identity.
 
 Heim is optional and starts off. Use matching development builds and a test profile for the [Atlify Home preview](https://github.com/atlifylabs/heim/tree/5bded9aa0fb352b098383c85baee8fd59f188466#atlify-home-preview). The public release installer above doesn’t include this flow.
 
-Set up your home in [Heim on Android](https://github.com/atlifylabs/heim/blob/5bded9aa0fb352b098383c85baee8fd59f188466/clients/README.md). On this phone, open **Settings → Heim → Connect to Heim** in Lytt and approve its request in Heim. On Windows, open **Heim → Connect apps** and select Lytt. Check the permissions and verification code in **Heim → Add computer** on Android. You can also request just this app from its Windows settings. Either side can join first.
+Set up your home in [Heim on Android](https://github.com/atlifylabs/heim/blob/5bded9aa0fb352b098383c85baee8fd59f188466/clients/README.md). On this phone, open **Settings → Heim → Connect to Heim** in Lytt and approve its request in Heim. On Windows, open **Heim → Connect apps** and select **Lytt progress**. Check the permissions and verification code in **Heim → Add computer** on Android. You can also request just this app from its Windows settings. Either side can join first.
 
 Enable sync separately on each side. Manage access and save a recovery kit in Heim on Android. Windows Heim can check storage and revoke other approvals. Both managers can close between changes. Keep separate backups.
 
