@@ -11,14 +11,20 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, WindowExt as _, 
 use gpui_kit::*;
 use lytt_core::{Engine, EpisodeId, PlaylistId};
 
-/// Ask before doing something that removes data.
+#[derive(Clone, Copy)]
+pub(crate) enum Confirmation {
+    Remove(&'static str),
+    Allow,
+}
+
+/// Ask before deleting data or granting storage access.
 pub fn confirm(
     window: &mut Window,
     cx: &mut App,
     title: &'static str,
     subject: impl Into<SharedString>,
     note: impl Into<SharedString>,
-    action: &'static str,
+    action: Confirmation,
     on_confirm: impl Fn(&mut Window, &mut App) + 'static,
 ) {
     let subject: SharedString = subject.into();
@@ -27,6 +33,11 @@ pub fn confirm(
     // The builder can run more than once, so it only clones what it needs.
     window.open_dialog(cx, move |dialog, _, cx| {
         let on_confirm = on_confirm.clone();
+        let button = Button::new("confirm-ok");
+        let button = match action {
+            Confirmation::Allow => button.primary().label("Allow"),
+            Confirmation::Remove(label) => button.danger().label(label),
+        };
         dialog.title(title).w(px(440.)).child(
             v_flex()
                 .gap_5()
@@ -50,12 +61,10 @@ pub fn confirm(
                                 .label("Cancel")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
-                        .child(Button::new("confirm-ok").danger().label(action).on_click(
-                            move |_, window, cx| {
-                                on_confirm(window, cx);
-                                window.close_dialog(cx);
-                            },
-                        )),
+                        .child(button.on_click(move |_, window, cx| {
+                            on_confirm(window, cx);
+                            window.close_dialog(cx);
+                        })),
                 ),
         )
     });

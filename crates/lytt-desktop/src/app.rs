@@ -904,7 +904,7 @@ impl Lytt {
             "Remove source?",
             feed.title.clone(),
             note,
-            "Remove source",
+            crate::dialogs::Confirmation::Remove("Remove source"),
             move |_, _| engine.remove_feed(id),
         );
     }

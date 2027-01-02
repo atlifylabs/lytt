@@ -61,7 +61,7 @@ impl Lytt {
             "Remove download?",
             episode.title,
             message,
-            "Remove",
+            crate::dialogs::Confirmation::Remove("Remove"),
             move |window, cx| {
                 let _ = weak.update(cx, |this, cx| {
                     if here && this.player.id() == Some(id) {
@@ -243,7 +243,7 @@ impl Lytt {
                 "Change storage settings?",
                 if remote { "Phone" } else { "This computer" },
                 note,
-                "Allow",
+                crate::dialogs::Confirmation::Allow,
                 move |window, cx| {
                     let _ = weak.update(cx, |this, cx| {
                         this.write_storage(remote, new.clone(), window, cx)

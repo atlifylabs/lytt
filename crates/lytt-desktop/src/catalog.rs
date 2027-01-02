@@ -459,7 +459,11 @@ impl Catalog {
         if here || (phone && !backed) {
             let file = episode.local_path.as_ref().context("Missing file")?;
             let stamp = library::file_stamp(file)?;
-            ensure!(episode.library.file_stamp.as_ref() == Some(&stamp));
+            // A phone-only removal can retain a verified older desktop file
+            // that predates file stamps. Never delete an unstamped local file.
+            if here {
+                ensure!(episode.library.file_stamp.as_ref() == Some(&stamp));
+            }
             ensure!(
                 blake3::Hasher::new()
                     .update_reader(File::open(file)?)?
@@ -467,6 +471,10 @@ impl Catalog {
                     .to_hex()
                     .as_str()
                     == hash
+            );
+            ensure!(
+                library::file_stamp(file)? == stamp,
+                "File changed during verification"
             );
             if here && !backed {
                 let path = self.phone_path(&episode).context("Phone offline")?;

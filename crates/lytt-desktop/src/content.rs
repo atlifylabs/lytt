@@ -190,7 +190,7 @@ impl Lytt {
                         "Delete playlist?",
                         name.clone(),
                         "This removes the playlist. Your audio files stay in your library.",
-                        "Delete",
+                        crate::dialogs::Confirmation::Remove("Delete"),
                         move |_, _| {
                             engine.delete_playlist(pid);
                         },

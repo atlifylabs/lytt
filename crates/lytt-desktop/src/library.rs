@@ -668,6 +668,7 @@ impl Lytt {
         let phone = self.player.catalog.phone_download(e);
         let allowed = self.storage.phone.as_ref().is_some_and(|p| p.manageable);
         let local = e.library.pinned
+            && e.library.file_stamp.is_some()
             && status.local
             && !current
             && (e.library.stored || status.peer_online);

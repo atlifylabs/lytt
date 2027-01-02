@@ -498,7 +498,7 @@ impl Lytt {
                     let engine=this.engine.clone();
                     confirm(window,cx,"Remove this download?",title.clone(),
                         "This deletes the audio file from your library folder. It may be the last copy. Other devices and Heim keep their copies.",
-                        "Remove", move |_,_|engine.delete_local(id));
+                        crate::dialogs::Confirmation::Remove("Remove"), move |_,_|engine.delete_local(id));
                 }))
                 .into_any_element();
             return (
