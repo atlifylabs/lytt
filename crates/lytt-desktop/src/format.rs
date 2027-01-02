@@ -138,10 +138,6 @@ pub fn device_line(status: &DeviceStatus) -> String {
     }
 }
 
-pub fn device_name(_status: &DeviceStatus) -> String {
-    "Phone".into()
-}
-
 /// First letter for a placeholder cover.
 pub fn initial(title: &str) -> String {
     title

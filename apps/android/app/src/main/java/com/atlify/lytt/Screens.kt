@@ -35,7 +35,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
-import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
@@ -50,15 +49,19 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlaylistRemove
 import androidx.compose.material.icons.filled.Podcasts
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -101,6 +104,7 @@ private enum class MusicSubTab(val label: String) {
     SONGS("Songs"),
     ARTISTS("Artists"),
     ALBUMS("Albums"),
+    LIKED("Liked"),
 }
 
 private enum class PodcastSubTab(val label: String) {
@@ -139,6 +143,7 @@ private sealed interface Screen {
     data object BookFilterSort : Screen
     data class GroupDetail(val kind: GroupKind, val title: String) : Screen
     data class PlaylistDetail(val name: String) : Screen
+    data class ConfirmAudio(val track: Track) : Screen
     data class TrackActions(val path: String, val queueIndex: Int? = null) : Screen
     data class PickPlaylist(val trackPaths: List<String>, val subtitle: String) : Screen
     data class AddTracksToPlaylist(val playlistName: String) : Screen
@@ -149,6 +154,7 @@ private sealed interface Screen {
     data object ConfirmClearQueue : Screen
     data object NeedWriteAccess : Screen
     data object Settings : Screen
+    data class Storage(val remote: Boolean) : Screen
     data object Heim : Screen
     data object DesktopSync : Screen
     data object ScanDesktopQr : Screen
@@ -213,7 +219,9 @@ fun MusicApp(
         return
     }
 
-    val playback by PlaybackController.state.collectAsState()
+    val localPlayback by PlaybackController.state.collectAsState()
+    val remotePlayback by PlaybackLink.remote.collectAsState()
+    val playback = remotePlayback ?: localPlayback
     LaunchedEffect(playback.stateVersion) {
         if (playback.stateVersion > 0L) onRefresh()
     }
@@ -240,14 +248,30 @@ fun MusicApp(
     val current = stack.last()
     BackHandler(enabled = stack.size > 1) { pop() }
 
+    val app = LocalContext.current.applicationContext
     // Full-screen push screens (zero dim scrims, zero floating modals, instant e-ink redraw).
     when (current) {
+        is Screen.ConfirmAudio -> {
+            val track = current.track
+            ConfirmScreen(
+                title = "Remove download?",
+                message = "Remove this phone’s copy of “${track.title}”? It stays in your library. You’ll need a connection to play it again.",
+                actionLabel = "Remove",
+                onBack = { pop() },
+                onConfirm = {
+                    SharedAudio.changeDownload(app, track)
+                    pop()
+                },
+            )
+            return
+        }
         Screen.NowPlaying -> {
             if (playback.currentTrack == null) {
                 pop()
             } else {
                 NowPlayingScreen(
                     playback = playback,
+                    onRemoveDownload = { push(Screen.ConfirmAudio(it)) },
                     onBack = { pop() },
                     onOpenQueue = { push(Screen.Queue) },
                     onToggleListened = onToggleListened,
@@ -361,6 +385,7 @@ fun MusicApp(
             } else {
                 TrackActionsScreen(
                     track = track,
+                    onConfirmAudio = { push(Screen.ConfirmAudio(track)) },
                     onBack = { pop() },
                     onPlayNext = if (qIdx == null) {
                         {
@@ -516,7 +541,7 @@ fun MusicApp(
         Screen.ConfirmClearQueue -> {
             ConfirmScreen(
                 title = "Clear queue",
-                message = "Clear all ${playback.userQueue.size} tracks from the queue?",
+                message = "Clear the tracks you added to the queue? The current track and the list that follows will stay.",
                 actionLabel = "Clear",
                 onBack = { pop() },
                 onConfirm = {
@@ -547,14 +572,19 @@ fun MusicApp(
                 onAppearanceChange = onAppearanceChange,
                 onOpenDesktopSync = { push(Screen.DesktopSync) },
                 onHome = { push(Screen.Heim) },
+                onStorage = { push(Screen.Storage(false)) },
                 canWriteFiles = canWriteFiles,
                 onOpenAllFilesSettings = onOpenAllFilesSettings,
                 onBack = { pop() },
             )
             return
         }
+        is Screen.Storage -> {
+            StorageScreen(syncState.connectedCount > 0, current.remote) { pop() }
+            return
+        }
         Screen.Heim -> {
-            HeimScreen() { pop() }
+            HeimScreen(syncState.connectedCount > 0) { pop() }
             return
         }
         Screen.DesktopSync -> {
@@ -572,6 +602,7 @@ fun MusicApp(
                 onCancelPairing = onCancelPairing,
                 onCopyTicket = onCopyTicket,
                 onRevokePeer = onRevokePeer,
+                onDownloads = { push(Screen.Storage(true)) },
             )
             return
         }
@@ -842,18 +873,20 @@ private fun MusicTabScreen(
     onTrackActions: (Track) -> Unit,
     onDeleteTrack: (Track) -> Unit,
 ) {
-    val songs = remember(tracks, sort, status) {
-        LibraryLogic.sortTracks(LibraryLogic.filterTracks(tracks, CategoryFilter.MUSIC, status), sort)
+    val liked by PlaybackLink.likes.collectAsState()
+    val songs = remember(tracks, sort, status, subTab, liked) {
+        val items = if (subTab == MusicSubTab.LIKED) tracks.filter { PlaybackLink.key(it) in liked } else tracks
+        LibraryLogic.sortTracks(LibraryLogic.filterTracks(items, CategoryFilter.MUSIC, status), sort)
     }
     val groups = remember(tracks, subTab) {
         when (subTab) {
-            MusicSubTab.SONGS -> emptyList()
+            MusicSubTab.SONGS, MusicSubTab.LIKED -> emptyList()
             MusicSubTab.ARTISTS -> LibraryLogic.groupByArtists(tracks)
             MusicSubTab.ALBUMS -> LibraryLogic.groupByAlbums(tracks)
         }
     }
     var editing by remember { mutableStateOf(false) }
-    if (subTab != MusicSubTab.SONGS || songs.isEmpty()) editing = false
+    if ((subTab != MusicSubTab.SONGS && subTab != MusicSubTab.LIKED) || songs.isEmpty()) editing = false
     BackHandler(editing) { editing = false }
 
     Column(Modifier.fillMaxSize()) {
@@ -862,7 +895,7 @@ private fun MusicTabScreen(
                 IconButton(onClick = { editing = false }) { Icon(Icons.Filled.Check, "Done") }
             } else {
                 IconButton(onClick = onSearch) { Icon(Icons.Filled.Search, "Search") }
-                if (subTab == MusicSubTab.SONGS) {
+                if (subTab == MusicSubTab.SONGS || subTab == MusicSubTab.LIKED) {
                     IconButton(onClick = onSort) { Icon(Icons.Filled.Tune, "Sort") }
                     if (songs.isNotEmpty()) {
                         IconButton(onClick = { editing = true }) { Icon(Icons.Filled.Edit, "Edit") }
@@ -897,7 +930,7 @@ private fun MusicTabScreen(
         }
 
         when (subTab) {
-            MusicSubTab.SONGS -> {
+            MusicSubTab.SONGS, MusicSubTab.LIKED -> {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -926,7 +959,7 @@ private fun MusicTabScreen(
                 if (songs.isEmpty()) {
                     if (status == StatusFilter.OFFLINE) {
                         EmptyNote("No offline songs yet", action = "Filter & Sort", onAction = onSort)
-                    } else EmptyNote("No music yet")
+                    } else EmptyNote(if (subTab == MusicSubTab.LIKED) "No liked songs yet" else "No music yet")
                     return
                 }
 
@@ -969,6 +1002,21 @@ private fun MusicTabScreen(
     }
 }
 
+@Composable
+private fun PodcastListingRow(entry: PodcastListing) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = Gutter, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        TextMMD(entry.show, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        TextMMD(entry.title, style = MaterialTheme.typography.titleMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        val ready = entry.status == "available" || entry.status == "failed"
+        val action = when (entry.status) {
+            "available" -> "Download on computer"
+            "failed" -> "Retry on computer"
+            else -> "Downloading on computer…"
+        }
+        SecondaryButton(action, enabled = ready) { PlaybackLink.send("episode", id = entry.id) }
+    }
+}
+
 /* ---- Tab 2: Podcasts (Episodes | Shows) ------------------------------------ */
 
 @Composable
@@ -996,15 +1044,17 @@ private fun PodcastsTabScreen(
             sort,
         )
     }
-    val shows = remember(tracks) { LibraryLogic.groupByShows(tracks) }
+    val listings by PlaybackLink.episodes.collectAsState()
     var editing by remember { mutableStateOf(false) }
+    val available = if (!editing && status == StatusFilter.ALL) listings else emptyList()
+    val shows = remember(tracks) { LibraryLogic.groupByShows(tracks) }
     if (subTab != PodcastSubTab.EPISODES || episodes.isEmpty()) editing = false
     BackHandler(editing) { editing = false }
 
     val summary = buildList {
         if (status != StatusFilter.ALL) add(status.label)
         add(sort.label)
-        add("${episodes.size}")
+        add("${episodes.size + available.size}")
     }.joinToString(" · ")
 
     Column(Modifier.fillMaxSize()) {
@@ -1070,7 +1120,7 @@ private fun PodcastsTabScreen(
                 }
                 DottedDivider(inset = 0.dp)
 
-                if (episodes.isEmpty()) {
+                if (episodes.isEmpty() && available.isEmpty()) {
                     EmptyNote(
                         if (status != StatusFilter.ALL) "No episodes match this filter" else "No podcasts yet",
                         action = if (status != StatusFilter.ALL) "Filter & Sort" else null,
@@ -1079,6 +1129,15 @@ private fun PodcastsTabScreen(
                     return
                 }
 
+                // Keep playable episodes ahead of potentially hundreds of feed
+                // listings. A new first episode should be visible at the top.
+                var previousCount by remember { mutableIntStateOf(episodes.size) }
+                LaunchedEffect(episodes.size) {
+                    if (episodes.size > previousCount && episodesState.firstVisibleItemIndex <= episodes.size - previousCount) {
+                        episodesState.scrollToItem(0)
+                    }
+                    previousCount = episodes.size
+                }
                 ScrollList(Modifier.weight(1f), episodesState) {
                     itemsIndexed(episodes, key = { _, t -> t.path }) { idx, track ->
                         if (editing) {
@@ -1098,9 +1157,42 @@ private fun PodcastsTabScreen(
                         }
                         DottedDivider()
                     }
+                    if (episodes.isNotEmpty() && available.isNotEmpty()) item(key = "from-feeds") {
+                        TextMMD("From your feeds", Modifier.padding(horizontal = Gutter, vertical = 12.dp),
+                            style = MaterialTheme.typography.titleSmall)
+                        DottedDivider()
+                    }
+                    itemsIndexed(available, key = { _, e -> e.id }) { _, entry ->
+                        PodcastListingRow(entry)
+                        DottedDivider()
+                    }
                 }
             }
             PodcastSubTab.SHOWS -> {
+                if (listings.isNotEmpty()) {
+                    val byShow = remember(listings) { listings.groupBy { it.show } }
+                    var expanded by remember { mutableStateOf<String?>(null) }
+                    val names = remember(shows, byShow) { (shows.map { it.title } + byShow.keys).distinct().sorted() }
+                    ScrollList(Modifier.weight(1f), showsState) {
+                        names.forEach { name ->
+                            item(key = "show:$name") {
+                                SecondaryButton(name, Modifier.fillMaxWidth()) {
+                                    if (name in byShow) expanded = if (expanded == name) null else name
+                                    else onOpenShow(name)
+                                }
+                            }
+                            if (expanded == name) {
+                                if (shows.any { it.title == name }) item {
+                                    SecondaryButton("Saved episodes", Modifier.fillMaxWidth()) { onOpenShow(name) }
+                                }
+                                itemsIndexed(byShow[name].orEmpty(), key = { _, e -> e.id }) { _, episode ->
+                                    PodcastListingRow(episode)
+                                }
+                            }
+                        }
+                    }
+                    return
+                }
                 if (shows.isEmpty()) {
                     EmptyNote("No shows yet")
                     return
@@ -1565,27 +1657,29 @@ private fun PlaylistDetailScreen(
 
 /* ---- Fixed-Height Rows (Follow the Lines: exact 72dp in all modes) --------- */
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun OfflineButton(track: Track, inPlayer: Boolean = false) {
+internal fun OfflineButton(track: Track, inPlayer: Boolean = false, onRemove: () -> Unit) {
     val copy = track.copyInfo ?: return
     val context = LocalContext.current
     val pending by SharedAudio.pending.collectAsState()
+    val progress by SharedAudio.progress.collectAsState()
     val busy = copy.id in pending
-    var confirm by remember(copy.id, copy.downloaded) { mutableStateOf(false) }
+    if (busy && !copy.downloaded) {
+        DownloadProgress(progress[copy.id] ?: 0)
+        return
+    }
     val title = when {
-        busy && copy.downloaded -> "Removing…"
-        busy -> "Saving…"
+        busy -> "Removing…"
         copy.downloaded -> "Remove download"
         !copy.available -> copy.label
-        else -> "Download for offline"
+        else -> if (inPlayer && PlaybackLink.remote.value != null) "Download to phone" else "Download for offline"
     }
     val action = {
         when {
             busy -> Unit
             copy.downloaded && !copy.computer && !copy.backedUp ->
                 SharedAudio.notify(context, "Reconnect your computer to check for another copy.")
-            copy.downloaded -> confirm = true
+            copy.downloaded -> onRemove()
             !copy.available -> SharedAudio.notify(context, "Connect your computer or Heim first.")
             else -> SharedAudio.changeDownload(context, track)
         }
@@ -1595,25 +1689,6 @@ internal fun OfflineButton(track: Track, inPlayer: Boolean = false) {
         SecondaryButton(title, Modifier.fillMaxWidth(), enabled = !busy, onClick = action)
     } else {
         ActionRow(icon, title, onClick = action)
-    }
-    if (confirm) {
-        val palette = LocalEinkPalette.current
-        androidx.compose.material3.AlertDialog(
-            onDismissRequest = { confirm = false },
-            containerColor = palette.canvas,
-            titleContentColor = palette.ink, textContentColor = palette.ink,
-            title = { TextMMD("Remove download?") },
-            text = { TextMMD("Remove this phone’s copy of “${track.title}”? It stays in your library. You’ll need a connection to play it again.") },
-            confirmButton = {
-                androidx.compose.material3.TextButton(onClick = {
-                    confirm = false
-                    SharedAudio.changeDownload(context, track)
-                }) { TextMMD("Remove", color = palette.ink) }
-            },
-            dismissButton = {
-                androidx.compose.material3.TextButton(onClick = { confirm = false }) { TextMMD("Cancel", color = palette.ink) }
-            }
-        )
     }
 }
 
@@ -1639,8 +1714,7 @@ private fun CleanTrackRow(
                     style = MaterialTheme.typography.titleMedium, maxLines = 1,
                     fontWeight = if (playing) FontWeight.Bold else FontWeight.Medium,
                     overflow = TextOverflow.Ellipsis)
-                TextMMD(listOf(track.copyInfo.label, track.subtitleLabel).filter(String::isNotBlank).joinToString(" · "),
-                    style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                AudioLocation(track.copyInfo, track.subtitleLabel)
             }
             TextMMD(
                 LibraryLogic.formatDuration(track.durationMs),
@@ -1999,6 +2073,7 @@ private fun FilterSortScreen(
 @Composable
 private fun TrackActionsScreen(
     track: Track,
+    onConfirmAudio: () -> Unit,
     onBack: () -> Unit,
     onPlayNext: (() -> Unit)? = null,
     onAddToQueue: (() -> Unit)? = null,
@@ -2031,8 +2106,15 @@ private fun TrackActionsScreen(
         }
         DottedDivider(inset = 0.dp)
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            val likes by PlaybackLink.likes.collectAsState()
+            PlaybackLink.key(track).let { key ->
+                val liked = key in likes
+                ActionRow(if (liked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                    if (liked) "Remove from Liked" else "Like") { PlaybackLink.like(track) }
+                DottedDivider()
+            }
             if (track.copyInfo != null) {
-                OfflineButton(track)
+                OfflineButton(track, onRemove = onConfirmAudio)
                 DottedDivider()
             }
             if (onRemoveFromQueue != null) {
@@ -2040,11 +2122,11 @@ private fun TrackActionsScreen(
                 DottedDivider()
             } else {
                 if (onPlayNext != null) {
-                    ActionRow(Icons.AutoMirrored.Filled.PlaylistPlay, "Play next in queue", onClick = onPlayNext)
+                    ActionRow(QueueNextIcon, "Play next in queue", onClick = onPlayNext)
                     DottedDivider()
                 }
                 if (onAddToQueue != null) {
-                    ActionRow(Icons.AutoMirrored.Filled.QueueMusic, "Play last in queue", onClick = onAddToQueue)
+                    ActionRow(QueueLastIcon, "Play last in queue", onClick = onAddToQueue)
                     DottedDivider()
                 }
             }
@@ -2278,7 +2360,7 @@ private fun TextEntryScreen(
 }
 
 @Composable
-private fun ConfirmScreen(
+internal fun ConfirmScreen(
     title: String,
     message: String,
     actionLabel: String,
@@ -2288,7 +2370,7 @@ private fun ConfirmScreen(
     Column(Modifier.fillMaxSize().background(LocalEinkPalette.current.canvas)) {
         AppBar(title, onBack = onBack)
         Column(
-            Modifier.weight(1f).fillMaxWidth().padding(24.dp),
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -2308,22 +2390,18 @@ private fun SettingsScreen(
     syncState: UiSyncState,
     onAppearanceChange: (AtlifyAppearance) -> Unit,
     onOpenDesktopSync: () -> Unit,
+    onStorage: () -> Unit,
     onHome: () -> Unit,
     canWriteFiles: Boolean,
     onOpenAllFilesSettings: () -> Unit,
     onBack: () -> Unit,
 ) {
     val syncDetail = when {
-        !syncState.enabled -> "Off"
-        syncState.connectedCount > 0 -> {
-            val path = if (syncState.directPeers > 0) "Direct P2P" else "Relayed"
-            "Connected · $path"
-        }
-        syncState.directOnly -> "Listening · Local only"
-        syncState.running -> "Listening"
-        else -> "Starting…"
+        !syncState.enabled -> "Sync off"
+        syncState.connectedCount > 0 -> if (syncState.directPeers > 0) "Connected directly" else "Connected through relay"
+        syncState.peers.isNotEmpty() -> "Paired · Offline"
+        else -> "Pair a computer"
     }
-
     Column(Modifier.fillMaxSize().background(LocalEinkPalette.current.canvas)) {
         AppBar("Settings", onBack = onBack)
         Column(
@@ -2331,14 +2409,24 @@ private fun SettingsScreen(
                 .weight(1f)
                 .verticalScroll(rememberScrollState()),
         ) {
-            TextMMD("Connected devices & apps", modifier = Modifier.padding(Gutter), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            TextMMD("Devices", modifier = Modifier.padding(Gutter), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            SettingsNavRow(title = "This phone", detail = "Offline downloads and limit", onClick = onStorage)
             SettingsNavRow(
                 title = "Computer",
                 detail = syncDetail,
                 onClick = onOpenDesktopSync,
             )
             val home by LyttHome.state.collectAsState()
-            SettingsNavRow(title = "Heim", detail = home.status, onClick = onHome)
+            val context = LocalContext.current
+            val revision by SharedAudio.revision.collectAsState()
+            val audioOn = remember(revision) { SharedAudio.enabled(context) }
+            val active = listOfNotNull("Audio".takeIf { audioOn }, "Progress".takeIf { home.enabled })
+            SettingsNavRow(title = "Heim", detail = active.joinToString(" · ").ifBlank { "Set up or manage sync" }, onClick = onHome)
+            var cellular by remember { mutableStateOf(AudioPolicy.cellular(context)) }
+            SettingsSwitchRow("Stream on cellular", cellular) {
+                AudioPolicy.setCellular(context, it)
+                cellular = it
+            }
             Column(
                 Modifier
                     .fillMaxWidth()
@@ -2356,7 +2444,7 @@ private fun SettingsScreen(
             }
             DottedDivider()
             SettingsNavRow(
-                title = "Storage access",
+                title = "File permissions",
                 detail = if (canWriteFiles) "All files allowed" else "Action needed",
                 onClick = onOpenAllFilesSettings,
             )
@@ -2385,7 +2473,9 @@ private fun DesktopSyncScreen(
     onCancelPairing: () -> Unit,
     onCopyTicket: (String) -> Unit,
     onRevokePeer: (String) -> Unit,
+    onDownloads: () -> Unit,
 ) {
+    var manage by remember { mutableStateOf(false) }
     val palette = LocalEinkPalette.current
     Column(Modifier.fillMaxSize().background(palette.canvas)) {
         AppBar("Computer", onBack = onBack)
@@ -2397,26 +2487,22 @@ private fun DesktopSyncScreen(
             SettingsSwitchRow("Desktop sync", state.enabled, onToggleSync)
 
             if (state.enabled) {
-                SettingsSwitchRow("Local / direct only", state.directOnly, onToggleDirectOnly)
+                if (state.connectedCount > 0) {
+                    SettingsNavRow("Offline downloads", "Manage downloads and the computer’s limit", onClick = onDownloads)
+                }
+                if (state.peers.isNotEmpty()) {
+                    SettingsNavRow(if (manage) "Hide connection options" else "Manage connection",
+                        if (state.connectedCount > 0) "Paired · Connected" else "Paired · Offline",
+                        onClick = { manage = !manage })
+                }
+                if (manage) SettingsSwitchRow("Local network only", state.directOnly, onToggleDirectOnly)
                 Column(
                     modifier = Modifier.fillMaxWidth().padding(Gutter),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    TextMMD(
-                        text = if (state.running) {
-                            if (state.connectedCount > 0) {
-                                val path = if (state.directPeers > 0) "Direct P2P" else "Relayed"
-                                "Connected · $path"
-                            } else if (state.directOnly) {
-                                "Listening · Local only"
-                            } else {
-                                "Listening"
-                            }
-                        } else {
-                            "Starting…"
-                        },
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
+                    if (state.peers.isEmpty() && state.pairingTicket == null) TextMMD(
+                        "On your computer, open Lytt → Settings → Devices → Phone. Choose Pair phone, then scan the code here.",
+                        style = MaterialTheme.typography.bodyMedium,
                     )
                     if (!state.statusNotice.isNullOrBlank()) {
                         TextMMD(
@@ -2457,24 +2543,14 @@ private fun DesktopSyncScreen(
                             }
                             SecondaryButton("Cancel", Modifier.weight(1f), onClick = onCancelPairing)
                         }
-                    } else {
+                    } else if (manage || state.peers.isEmpty()) {
                         PrimaryButton("Scan desktop QR", Modifier.fillMaxWidth(), onClick = onScanDesktopQr)
-                        SecondaryButton("Show phone ticket", Modifier.fillMaxWidth(), onClick = onBeginPairing)
+                        SecondaryButton("Pair with a code instead", Modifier.fillMaxWidth(), onClick = onBeginPairing)
                     }
                 }
 
-                SolidRule()
-                if (state.peers.isEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = Gutter, vertical = 16.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        TextMMD("Paired desktops", style = MaterialTheme.typography.titleMedium)
-                        TextMMD("None", style = MaterialTheme.typography.bodyMedium)
-                    }
-                } else {
+                if (manage && state.peers.isNotEmpty()) {
+                    SolidRule()
                     for (peer in state.peers) {
                         Row(
                             modifier = Modifier
@@ -2487,7 +2563,7 @@ private fun DesktopSyncScreen(
                                 TextMMD(peer.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
                                 TextMMD("${peer.endpointId.take(12)}…", style = MaterialTheme.typography.bodySmall)
                             }
-                            SecondaryButton("Revoke") { onRevokePeer(peer.endpointId) }
+                            SecondaryButton("Unlink") { onRevokePeer(peer.endpointId) }
                         }
                         DottedDivider()
                     }

@@ -16,7 +16,7 @@ pub fn extension(p: &Path) -> Option<String> {
     let ext = p.extension()?.to_str()?.to_ascii_lowercase();
     matches!(
         ext.as_str(),
-        "mp3" | "flac" | "aac" | "wav" | "m4a" | "mp4" | "ogg" | "alac"
+        "mp3" | "m4b" | "flac" | "aac" | "wav" | "m4a" | "mp4" | "ogg" | "alac"
     )
     .then_some(ext)
 }
@@ -145,6 +145,16 @@ impl Published {
             tracks: self.tracks[offset..end].to_vec(),
             more: end < self.tracks.len(),
         }
+    }
+    /// Select only public phone files here. Private copies require a catalog lookup.
+    pub(super) fn backup_source(&self, id: &str) -> Result<(Listing, File, AudioVersion)> {
+        let track = self
+            .tracks
+            .iter()
+            .find(|t| t.id == id && t.relative.is_some())
+            .context("refresh the library before backing up this track")?;
+        let (file, version) = self.open(&name(track))?;
+        Ok((track.clone(), file, version))
     }
     pub(super) fn open(&self, token: &str) -> Result<(File, AudioVersion)> {
         let (path, version) = self.files.get(token).context("track not shared")?;

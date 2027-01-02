@@ -1,5 +1,7 @@
 package com.atlify.lytt
 
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -13,6 +15,12 @@ import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.collectAsState
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -70,7 +78,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.mudita.mmd.components.slider.SliderMMD
+import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.FastRewind
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
 import com.mudita.mmd.components.text.TextMMD
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -86,6 +97,7 @@ fun MiniPlayerBar(
     onOpenQueue: () -> Unit,
     onTogglePlay: () -> Unit,
 ) {
+    val remote by PlaybackLink.remote.collectAsState()
     val resumed = LocalResumed.current
     var tick by remember { mutableIntStateOf(0) }
     LaunchedEffect(resumed, isPlaying, track.path) {
@@ -95,10 +107,10 @@ fun MiniPlayerBar(
             tick++
         }
     }
-    val livePos = remember(positionMs, tick, resumed, track.path) {
+    val livePos = remember(positionMs, tick, resumed, track.path, isPlaying, remote != null) {
         if (isPlaying) PlaybackController.currentPositionMs() else positionMs
     }
-    val duration = durationMs.coerceAtLeast(track.durationMs)
+    val duration = durationMs.takeIf { it > 0L } ?: track.durationMs
     val progress = if (duration > 0L) (livePos.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
 
     Box(
@@ -127,7 +139,7 @@ fun MiniPlayerBar(
                     overflow = TextOverflow.Ellipsis,
                 )
                 TextMMD(
-                    track.subtitleLabel,
+                    outputLabel(track, remote, isPlaying, short = true),
                     style = MaterialTheme.typography.labelSmall,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -152,22 +164,14 @@ fun MiniPlayerBar(
                 )
             }
         }
-        // Thick solid black progress bar flush along the bottom edge above the 2px SolidRule.
-        if (progress > 0f) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .fillMaxWidth(progress)
-                    .height(4.dp)
-                    .background(LocalEinkPalette.current.ink),
-            )
-        }
+        PlaybackRail(track, remote, progress, Modifier.align(Alignment.BottomStart))
     }
 }
 
 @Composable
 fun NowPlayingScreen(
     playback: PlaybackState,
+    onRemoveDownload: (Track) -> Unit,
     onBack: () -> Unit,
     onOpenQueue: () -> Unit,
     onToggleListened: (Track) -> Unit,
@@ -175,6 +179,9 @@ fun NowPlayingScreen(
     onDelete: (Track) -> Unit,
 ) {
     val track = playback.currentTrack ?: return
+    val remote by PlaybackLink.remote.collectAsState()
+    val transferring by PlaybackLink.transferring.collectAsState()
+    val likes by PlaybackLink.likes.collectAsState()
     val resumed = LocalResumed.current
     var tick by remember { mutableIntStateOf(0) }
     // Only tick while visible in the foreground and actively playing.
@@ -185,10 +192,10 @@ fun NowPlayingScreen(
             tick++
         }
     }
-    val livePos = remember(playback.positionMs, tick, resumed) {
+    val livePos = remember(playback.positionMs, tick, resumed, track.path, playback.isPlaying, remote != null) {
         if (playback.isPlaying) PlaybackController.currentPositionMs() else playback.positionMs
     }
-    val duration = playback.durationMs.coerceAtLeast(track.durationMs).coerceAtLeast(1L)
+    val duration = playback.durationMs.takeIf { it > 0L } ?: track.durationMs.coerceAtLeast(1L)
     val speedLabel = when (playback.speed) {
         1.0f -> "1x"
         1.25f -> "1.25x"
@@ -211,7 +218,14 @@ fun NowPlayingScreen(
             },
             onBack = onBack,
             actions = {
-                if (track.copyInfo == null) IconButton(onClick = { onDelete(track) }) {
+                PlaybackLink.key(track).let { key ->
+                    val liked = key in likes
+                    IconButton(onClick = { PlaybackLink.like(track) }) {
+                        Icon(if (liked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                            if (liked) "Remove from Liked" else "Like", tint = LocalEinkPalette.current.ink)
+                    }
+                }
+                if (track.copyInfo == null && remote == null) IconButton(onClick = { onDelete(track) }) {
                     Icon(Icons.Filled.Delete, "Delete", tint = LocalEinkPalette.current.ink)
                 }
                 IconButton(onClick = onOpenQueue) {
@@ -220,55 +234,37 @@ fun NowPlayingScreen(
             },
         )
 
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 24.dp),
-            verticalArrangement = Arrangement.SpaceBetween,
-        ) {
+        PlayerBody { compact ->
             // Track identity
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 8.dp)) {
                 TextMMD(
                     track.title,
-                    fontSize = 26.sp,
+                    fontSize = if (compact) 23.sp else 26.sp,
                     fontWeight = FontWeight.Bold,
-                    maxLines = 3,
+                    maxLines = if (compact) 2 else 3,
                     overflow = TextOverflow.Ellipsis,
                 )
                 TextMMD(
                     if (track.isPodcast) track.showName else track.artist,
                     style = MaterialTheme.typography.titleMedium,
-                    maxLines = 2,
+                    maxLines = if (compact) 1 else 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (track.copyInfo != null) {
-                    TextMMD(track.copyInfo.label, style = MaterialTheme.typography.bodySmall, maxLines = 1)
-                } else if (track.isMusic && track.album.isNotBlank()) {
-                    TextMMD(
-                        track.album,
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                } else if (track.supportsResume && track.publishedAtSec != null && !track.publishedYearOnly) {
-                    TextMMD(
-                        LibraryLogic.formatUploadDate(track.publishedAtSec, yearOnly = false),
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1,
-                    )
+                TextMMD(
+                    outputLabel(track, remote, playback.isPlaying, short = false),
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                if (!compact && track.isMusic && track.album.isNotBlank()) {
+                    TextMMD(track.album, style = MaterialTheme.typography.bodySmall, maxLines = 1)
                 }
             }
 
             // Scrubber + fixed-width timer digits
             Column {
-                SliderMMD(
-                    value = livePos.coerceIn(0L, duration).toFloat(),
-                    onValueChange = { PlaybackController.seekTo(it.toLong()) },
-                    valueRange = 0f..duration.toFloat(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(4.dp))
+                PlaybackRail(track, remote, livePos.toFloat() / duration) {
+                    PlaybackController.seekTo((it * duration).toLong())
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -278,57 +274,74 @@ fun NowPlayingScreen(
                     FixedDigits(LibraryLogic.formatDuration(duration), 15.sp)
                 }
 
-                Spacer(Modifier.height(28.dp))
+                Spacer(Modifier.height(if (compact) 8.dp else 28.dp))
 
-                // Main transport: optically even spacing across Prev, -10s, Play/Pause, +10s, Next
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(onClick = { PlaybackController.previous() }, modifier = Modifier.size(48.dp)) {
-                        Icon(Icons.Filled.SkipPrevious, "Previous", Modifier.size(34.dp), tint = LocalEinkPalette.current.ink)
-                    }
-                    Spacer(Modifier.width(4.dp))
-                    HoldSeekButton(
-                        icon = Icons.Filled.Replay10,
-                        contentDescription = "Rewind 10s or hold to scrub",
-                        tapDeltaMs = -10_000L,
-                        holdStepMs = -5_000L,
-                    )
-                    Spacer(Modifier.width(16.dp))
-                    Box(
-                        modifier = Modifier
-                            .size(68.dp)
-                            .background(LocalEinkPalette.current.ink, CircleShape)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = { PlaybackController.togglePlayPause() },
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = if (playback.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                            contentDescription = if (playback.isPlaying) "Pause" else "Play",
-                            modifier = Modifier.size(38.dp),
-                            tint = LocalEinkPalette.current.canvas,
+                // Keep all seven touch targets at least 48 dp. Use two rows on narrower screens.
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val wide = maxWidth >= 344.dp
+                    @Composable fun scan(forward: Boolean) {
+                        val sign = if (forward) 1L else -1L
+                        HoldSeekButton(
+                            icon = if (forward) Icons.Filled.FastForward else Icons.Filled.FastRewind,
+                            contentDescription = if (forward) "Fast forward 30 seconds" else "Rewind 30 seconds",
+                            tapDeltaMs = sign * 30_000L, holdStepMs = sign * 10_000L,
                         )
                     }
-                    Spacer(Modifier.width(16.dp))
-                    HoldSeekButton(
-                        icon = Icons.Filled.Forward10,
-                        contentDescription = "Forward 10s or hold to scrub",
-                        tapDeltaMs = 10_000L,
-                        holdStepMs = 5_000L,
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    IconButton(onClick = { PlaybackController.next() }, modifier = Modifier.size(48.dp)) {
-                        Icon(Icons.Filled.SkipNext, "Next", Modifier.size(34.dp), tint = LocalEinkPalette.current.ink)
+                    Column {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            IconButton(onClick = { PlaybackController.previous() }, modifier = Modifier.size(48.dp)) {
+                                Icon(Icons.Filled.SkipPrevious, "Previous", Modifier.size(34.dp), tint = LocalEinkPalette.current.ink)
+                            }
+                            if (wide) scan(false)
+                            HoldSeekButton(
+                                icon = Icons.Filled.Replay10,
+                                contentDescription = "Rewind 10s or hold to scrub",
+                                tapDeltaMs = -10_000L,
+                                holdStepMs = -5_000L,
+                            )
+
+                            Box(
+                                modifier = Modifier
+                                    .size(if (wide) 56.dp else 60.dp)
+                                    .background(LocalEinkPalette.current.ink, CircleShape)
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                        onClick = { PlaybackController.togglePlayPause() },
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = if (playback.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                    contentDescription = if (playback.isPlaying) "Pause" else "Play",
+                                    modifier = Modifier.size(38.dp),
+                                    tint = LocalEinkPalette.current.canvas,
+                                )
+                            }
+
+                            HoldSeekButton(
+                                icon = Icons.Filled.Forward10,
+                                contentDescription = "Forward 10s or hold to scrub",
+                                tapDeltaMs = 10_000L,
+                                holdStepMs = 5_000L,
+                            )
+                            if (wide) scan(true)
+                            IconButton(onClick = { PlaybackController.next() }, modifier = Modifier.size(48.dp)) {
+                                Icon(Icons.Filled.SkipNext, "Next", Modifier.size(34.dp), tint = LocalEinkPalette.current.ink)
+                            }
+                        }
+
+                        if (!wide) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                            scan(false)
+                            scan(true)
+                        }
                     }
                 }
-
-                Spacer(Modifier.height(28.dp))
+                Spacer(Modifier.height(if (compact) 8.dp else 28.dp))
 
                 // Uniform 56x48dp secondary tiles — zero layout shift when cycling speed or toggling states.
                 Row(
@@ -348,7 +361,11 @@ fun NowPlayingScreen(
                         active = playback.shuffle,
                         onClick = { PlaybackController.toggleShuffle() },
                     )
-                    Box(
+                    if (remote != null) {
+                        SecondaryButton(if (transferring) "Moving…" else "Play here", enabled = !transferring) {
+                            PlaybackLink.send("take")
+                        }
+                    } else Box(
                         modifier = Modifier
                             .width(ActionTileWidth)
                             .height(ActionTileHeight)
@@ -386,11 +403,29 @@ fun NowPlayingScreen(
                     )
                 }
                 if (track.copyInfo != null) {
-                    Spacer(Modifier.height(12.dp))
-                    OfflineButton(track, inPlayer = true)
+                    Spacer(Modifier.height(if (compact) 8.dp else 12.dp))
+                    OfflineButton(track, inPlayer = true, onRemove = { onRemoveDownload(track) })
                 }
             }
         }
+    }
+}
+
+/** Keep the last action reachable on short displays and at larger text sizes. */
+@Composable
+private fun ColumnScope.PlayerBody(content: @Composable ColumnScope.(Boolean) -> Unit) {
+    BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+        val viewport = maxHeight
+        val compact = viewport < 480.dp
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .heightIn(min = viewport)
+                .padding(horizontal = if (maxWidth < 390.dp) 12.dp else 24.dp,
+                    vertical = if (compact) 10.dp else 24.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) { content(compact) }
     }
 }
 
@@ -407,6 +442,7 @@ private fun HoldSeekButton(
     Box(
         modifier = Modifier
             .size(48.dp)
+            .semantics { onClick { PlaybackController.seekBy(tapDeltaMs); true } }
             .pointerInput(tapDeltaMs, holdStepMs) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
@@ -420,9 +456,8 @@ private fun HoldSeekButton(
                             delay(250L)
                         }
                     }
-                    waitForUpOrCancellation()
-                    job.cancel()
-                    if (!held) {
+                    val released = try { waitForUpOrCancellation() != null } finally { job.cancel() }
+                    if (released && !held) {
                         PlaybackController.seekBy(tapDeltaMs)
                     }
                 }

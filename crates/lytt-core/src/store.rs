@@ -102,6 +102,11 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE episodes ADD COLUMN file_stamp TEXT;
      CREATE INDEX episode_audio ON episodes(audio_id);
      CREATE TABLE audio_files (digest TEXT PRIMARY KEY, body BLOB NOT NULL, confirmed INTEGER NOT NULL);",
+    // 6: Keep the source category when the publishing device is asleep.
+    "ALTER TABLE episodes ADD COLUMN audio_kind INTEGER CHECK(audio_kind BETWEEN 0 AND 2);",
+    // 7: Keep user classifications separate from source metadata and files.
+    "ALTER TABLE episodes ADD COLUMN category_override INTEGER CHECK(category_override BETWEEN 0 AND 2);
+     CREATE TABLE artist_categories(artist TEXT PRIMARY KEY, category INTEGER NOT NULL CHECK(category BETWEEN 0 AND 2));",
 ];
 
 const EPISODE_COLUMNS: &str = "e.id, e.feed_id, COALESCE(f.title, e.show), e.guid, e.title, \
@@ -110,7 +115,8 @@ const EPISODE_COLUMNS: &str = "e.id, e.feed_id, COALESCE(f.title, e.show), e.gui
      e.image_path, e.remove_pending, e.device_stale_path, e.downloaded_at, \
      e.listened, e.playback_pos_secs, e.pinned, e.liked, e.played_ms, e.position_ms, \
      e.observed_at, e.resume_ms, e.audio_id, e.file_stamp, \
-     EXISTS(SELECT 1 FROM audio_files a WHERE a.digest=e.audio_id AND a.confirmed=1)";
+     EXISTS(SELECT 1 FROM audio_files a WHERE a.digest=e.audio_id AND a.confirmed=1), e.audio_kind, e.category_override, \
+     (SELECT category FROM artist_categories WHERE artist=lytt_artist(COALESCE(NULLIF(e.artist,''),f.title,e.show,'')))";
 
 const EPISODE_FROM: &str = "FROM episodes e LEFT JOIN feeds f ON f.id = e.feed_id";
 
@@ -126,6 +132,9 @@ fn episode_from_row(row: &Row<'_>) -> rusqlite::Result<Episode> {
             audio_id: row.get(31)?,
             file_stamp: row.get(32)?,
             stored: row.get(33)?,
+            category: row.get(34)?,
+            track_override: row.get(35)?,
+            artist_override: row.get(36)?,
         },
         id: row.get(0)?,
         feed_id: row.get(1)?,
@@ -214,6 +223,13 @@ impl Store {
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         conn.execute_batch(SCHEMA)?;
         Self::migrate(&mut conn)?;
+        conn.create_scalar_function(
+            "lytt_artist",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC
+                | rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            |ctx| Ok(crate::library::artist_key(&ctx.get::<String>(0)?)),
+        )?;
         Ok(Store {
             conn: Mutex::new(conn),
         })
@@ -612,6 +628,58 @@ impl Store {
             .next())
     }
 
+    /// Only remove a single, unchanged, managed download. A track that gained
+    /// a replica while the dialog was open needs the normal storage workflow.
+    pub fn delete_single_download(
+        &self,
+        shown: &Episode,
+        stamp: &str,
+        roots: &[PathBuf],
+    ) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let e = tx.query_row(
+            &format!("SELECT {EPISODE_COLUMNS} {EPISODE_FROM} WHERE e.id=?1"),
+            [shown.id],
+            episode_from_row,
+        )?;
+        anyhow::ensure!(
+            e.state == EpisodeState::Downloaded
+                && !e.on_device()
+                && !e.library.stored
+                && e.local_path == shown.local_path
+                && e.library.audio_id == shown.library.audio_id
+                && e.library.file_stamp.as_deref().is_none_or(|s| s == stamp),
+            "Download changed"
+        );
+        let path = e.local_path.as_ref().context("Missing download")?;
+        anyhow::ensure!(
+            !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM episodes WHERE local_path=?1 AND id<>?2)",
+                params![path.to_string_lossy(), e.id],
+                |row| row.get::<_, bool>(0)
+            )?,
+            "Shared download"
+        );
+        let real = path.canonicalize()?;
+        anyhow::ensure!(
+            roots
+                .iter()
+                .any(|root| root.canonicalize().is_ok_and(|r| real.starts_with(r)))
+                && !path.is_symlink()
+                && crate::library::file_stamp(path)? == stamp,
+            "Unexpected file"
+        );
+        if e.feed_id.is_none() {
+            tx.execute("DELETE FROM episodes WHERE id=?1", [e.id])?;
+        } else {
+            tx.execute("UPDATE episodes SET state='available',local_path=NULL,pinned=0,file_stamp=NULL,audio_id=NULL WHERE id=?1",[e.id])?;
+        }
+        std::fs::remove_file(path)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// A feed's episodes: playlists in their own order, shows newest first.
     pub fn episodes_for_feed(&self, feed_id: FeedId) -> Result<Vec<Episode>> {
         self.query_episodes(
@@ -625,8 +693,8 @@ impl Store {
     pub fn latest(&self, limit: u32) -> Result<Vec<Episode>> {
         self.query_episodes(
             "WHERE e.feed_id IS NOT NULL AND f.kind NOT IN ('playlist', 'spotify') \
-             AND e.published_at IS NOT NULL \
-             ORDER BY e.published_at DESC, e.id DESC LIMIT ?1",
+             AND (e.published_at IS NOT NULL OR f.kind='podcast') \
+             ORDER BY COALESCE(e.published_at, e.created_at) DESC, e.id DESC LIMIT ?1",
             params![limit],
         )
     }
@@ -979,6 +1047,25 @@ impl Store {
         Ok(())
     }
 
+    /// Include tracks that only exist on Heim. A media ID follows the
+    /// same bytes across streaming, download and a later local import.
+    pub fn track_by_audio_id(&self, id: &str) -> Result<Option<Episode>> {
+        Ok(self
+            .query_episodes("WHERE e.audio_id = ?1 ORDER BY e.id LIMIT 1", params![id])?
+            .pop())
+    }
+
+    pub fn playback_paths(&self) -> Result<Vec<String>> {
+        let db = self.conn();
+        let mut stmt = db.prepare(
+            "SELECT device_path FROM episodes WHERE device_path IS NOT NULL
+             UNION SELECT 'audio/' || audio_id FROM episodes WHERE length(audio_id)=64",
+        )?;
+        Ok(stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// A partial Heim page and a direct update both touch only known tracks.
     /// An older observation can never move a newer bookmark forward or back.
     pub fn apply_checkpoints(
@@ -991,7 +1078,7 @@ impl Store {
         {
             let mut update = tx.prepare(
                 "UPDATE episodes SET listened=?2, playback_pos_secs=?3, resume_ms=?4,
-                last_played_at=?5,observed_at=?6 WHERE device_path=?1 AND observed_at<=?6
+                last_played_at=?5,observed_at=?6 WHERE (device_path=?1 OR audio_id=?7) AND observed_at<=?6
                 AND (listened<>?2 OR resume_ms<>?4 OR last_played_at<>?5 OR observed_at<>?6)",
             )?;
             for (path, p) in states {
@@ -1006,7 +1093,8 @@ impl Store {
                     p.position_ms / 1000,
                     p.position_ms,
                     p.last_played_at,
-                    stamp
+                    stamp,
+                    path.strip_prefix("audio/").filter(|s| s.len() == 64)
                 ])? > 0;
             }
         }
@@ -1289,6 +1377,22 @@ mod tests {
         let feeds = store.feeds().unwrap();
         assert_eq!(feeds[0].episode_count, 3);
         assert_eq!(feeds[0].new_count, 1);
+    }
+
+    #[test]
+    fn undated_podcasts_appear_before_downloading() {
+        let db = Store::open_in_memory().unwrap();
+        let feed = db
+            .insert_feed("https://example.com/feed", &meta("Show"))
+            .unwrap();
+        let mut entry = ep("a", "Undated episode", 0);
+        entry.published_at = None;
+        db.upsert_episodes(feed, &[entry], false).unwrap();
+        let episode = db.latest(10).unwrap().pop().unwrap();
+        assert_eq!(episode.title, "Undated episode");
+        assert_eq!(episode.audio_category(), 1);
+        assert!(db.library().unwrap().is_empty());
+        assert_eq!(db.podcast_cards().unwrap()[0].id, episode.id);
     }
 
     #[test]

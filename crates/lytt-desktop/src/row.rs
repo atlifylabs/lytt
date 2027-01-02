@@ -3,14 +3,14 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lytt_core::{Episode, EpisodeId, EpisodeState, FeedKind, Phase, PlaylistId};
 
 use crate::app::{Lytt, ROW_HEIGHT, Selection};
-use crate::dialogs::confirm;
 use crate::format;
+use gpui_kit::component::menu::ContextMenuExt;
 
 /// Drag payload and floating preview when reordering items in a playlist.
 #[derive(Clone)]
@@ -50,7 +50,7 @@ impl Render for DragPlaylistItem {
 }
 
 /// Six-dot vertical drag grip, drawn with tiny circles so it needs no extra icon asset.
-fn drag_grip(color: Hsla) -> AnyElement {
+pub(crate) fn drag_grip(color: Hsla) -> AnyElement {
     let dot = move || div().size(px(2.5)).rounded_full().bg(color);
     let pair = move || h_flex().gap(px(2.5)).child(dot()).child(dot());
     v_flex()
@@ -137,7 +137,37 @@ impl Lytt {
             return div().h(px(ROW_HEIGHT)).into_any_element();
         };
         let theme = cx.theme();
-        if matches!(self.selection, Selection::Library | Selection::Queue) {
+        if self.selection == Selection::Artists {
+            let id = episode.id;
+            return h_flex()
+                .id(("artist-row", id as u64))
+                .h(px(ROW_HEIGHT))
+                .px_5()
+                .gap_3()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.list_hover))
+                .children(self.row_picture(episode, Picture::Square, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(episode.by().to_owned()),
+                )
+                .child(
+                    crate::icons::icon(crate::icons::LyttIcon::Right)
+                        .size_4()
+                        .text_color(theme.muted_foreground),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.select(Selection::Artist(id), cx)))
+                .into_any_element();
+        }
+        if matches!(
+            self.selection,
+            Selection::Music | Selection::Podcasts | Selection::Audiobooks | Selection::Artist(_)
+        ) {
             return self.track_row(episode, cx);
         }
         let with_show = !matches!(self.selection, Selection::Feed(_));
@@ -164,7 +194,7 @@ impl Lytt {
                             .truncate()
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
-                            .when(settled && self.selection != Selection::Phone, |title| {
+                            .when(settled && self.selection != Selection::Transfers, |title| {
                                 title.text_color(theme.muted_foreground)
                             })
                             .when(open_url.is_some(), |title| {
@@ -215,7 +245,6 @@ impl Lytt {
         }
 
         let (status, phone_action) = self.row_status_and_action(episode, cx);
-        let playlist_action = self.row_playlist_controls(episode, cx);
         let playlist_id = match self.selection {
             Selection::Playlist(pid) => Some(pid),
             _ => None,
@@ -227,16 +256,8 @@ impl Lytt {
             .flex_none()
             .gap_1()
             .items_center()
-            .child(playlist_action)
-            .child(
-                div()
-                    .w(px(28.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .children(phone_action),
-            );
+            .children(phone_action)
+            .child(self.track_button(ep_id, false, cx));
 
         let grip_color = theme.muted_foreground.opacity(0.55);
         let accent = theme.link;
@@ -307,7 +328,7 @@ impl Lytt {
             })
             .when(
                 episode.local_path.is_some() || episode.on_device() || episode.library.stored,
-                |row| row.child(self.play_button(episode, cx)),
+                |row| row.group("play-row").child(self.play_button(episode, cx)),
             )
             .child(main)
             .child(
@@ -318,55 +339,10 @@ impl Lytt {
                     .children(status)
                     .child(actions),
             )
+            .context_menu(self.track_menu(ep_id, false, cx))
             .into_any_element()
     }
 
-    pub(crate) fn row_playlist_controls(
-        &self,
-        episode: &Episode,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let key = episode.id as u64;
-        let ep_id = episode.id;
-        let button = if let Selection::Playlist(pid) = self.selection {
-            Button::new(("pl-rm", key))
-                .ghost()
-                .small()
-                .icon(crate::icons::icon(crate::icons::LyttIcon::X))
-                .tooltip("Remove from playlist (keeps the audio)")
-                .on_click(cx.listener(move |this, _, _, _| {
-                    this.engine.remove_from_playlist(pid, ep_id);
-                }))
-        } else {
-            let engine_for_pl = self.engine.clone();
-            let ep_title = episode.title.clone();
-            Button::new(("pl-add", key))
-                .ghost()
-                .small()
-                .icon(crate::icons::icon(crate::icons::LyttIcon::Plus))
-                .tooltip("Add to playlist")
-                .on_click(move |_, window, cx| {
-                    crate::dialogs::pick_playlists(
-                        window,
-                        cx,
-                        engine_for_pl.clone(),
-                        ep_id,
-                        ep_title.clone(),
-                    );
-                })
-        };
-        div()
-            .w(px(28.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(button)
-            .into_any_element()
-    }
-
-    /// Status indicator (left of the action cluster) and the primary phone action
-    /// button (in the fixed far-right column) so every row aligns vertically.
     fn row_status_and_action(
         &self,
         episode: &Episode,
@@ -380,6 +356,7 @@ impl Lytt {
 
         let label = |text: &'static str| div().text_xs().text_color(muted).child(text);
         let cancel = Button::new(("cancel", key))
+            .cursor_pointer()
             .ghost()
             .small()
             .icon(crate::icons::icon(crate::icons::LyttIcon::X))
@@ -459,6 +436,7 @@ impl Lytt {
                 )
                 .child(
                     Button::new(("retry", key))
+                        .cursor_pointer()
                         .small()
                         .label("Try again")
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -468,6 +446,7 @@ impl Lytt {
                 )
                 .into_any_element();
             let action = Button::new(("dismiss-failed", key))
+                .cursor_pointer()
                 .ghost()
                 .small()
                 .icon(crate::icons::icon(crate::icons::LyttIcon::Trash))
@@ -481,43 +460,18 @@ impl Lytt {
         }
 
         if episode.local_path.is_some() {
-            let title = episode.title.clone();
-            let give_up = Button::new(("remove-here", key))
-                .ghost()
-                .small()
-                .icon(crate::icons::icon(crate::icons::LyttIcon::Trash))
-                .tooltip("Remove download from this computer")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let engine=this.engine.clone();
-                    confirm(window,cx,"Remove this download?",title.clone(),
-                        "This deletes the audio file from your library folder. It may be the last copy. Other devices and Heim keep their copies.",
-                        "Remove", move |_,_|engine.delete_local(id));
-                }))
-                .into_any_element();
-            return (
-                Some(label("On this device").into_any_element()),
-                Some(give_up),
-            );
+            return (Some(label("On this device").into_any_element()), None);
         }
         if episode.on_device() || episode.library.stored || episode.library.audio_id.is_some() {
             let ready = self.player.catalog.availability(episode).can_download();
-            let item = episode.clone();
-            let action = Button::new(("download-copy", key))
-                .ghost()
-                .small()
-                .icon(crate::icons::icon(crate::icons::LyttIcon::ArrowDownToLine))
-                .disabled(!ready || self.downloading.contains(&id))
-                .tooltip("Download for offline")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.save_offline(item.clone(), window, cx)
-                }));
             return (
                 Some(label(if ready { "In library" } else { "Offline" }).into_any_element()),
-                Some(action.into_any_element()),
+                None,
             );
         }
         // Not taken yet.
         let take = Button::new(("take", key))
+            .cursor_pointer()
             .ghost()
             .small()
             .icon(crate::icons::icon(crate::icons::LyttIcon::ArrowDownToLine))

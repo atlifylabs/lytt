@@ -9,11 +9,57 @@ use rusqlite::{OptionalExtension, params};
 use std::{fs, io, path::Path, time::UNIX_EPOCH};
 use tempfile::NamedTempFile;
 
+pub fn artist_key(artist: &str) -> String {
+    let key = artist
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    match key.as_str() {
+        "unknown artist" | "unknown" | "various artists" | "library" | "<unknown>" => String::new(),
+        _ => key,
+    }
+}
+
+impl Store {
+    /// An explicit track choice wins over the artist default. Resetting either
+    /// layer reveals the original metadata without changing a file or feed.
+    pub fn set_category(&self, id: EpisodeId, artist: bool, category: Option<u8>) -> Result<()> {
+        ensure!(category.is_none_or(|v| v <= 2), "Unknown category");
+        if artist {
+            let track = self.episode(id)?.context("Unknown track")?;
+            let key = artist_key(track.by());
+            ensure!(!key.is_empty(), "Artist is unknown");
+            if let Some(kind) = category {
+                self.conn().execute(
+                    "INSERT INTO artist_categories VALUES(?1,?2)
+                    ON CONFLICT(artist) DO UPDATE SET category=excluded.category",
+                    params![key, kind],
+                )?;
+            } else {
+                self.conn()
+                    .execute("DELETE FROM artist_categories WHERE artist=?", [key])?;
+            }
+        } else {
+            ensure!(
+                self.conn().execute(
+                    "UPDATE episodes SET category_override=?1 WHERE id=?2",
+                    params![category, id]
+                )? == 1,
+                "Unknown track"
+            );
+        }
+        Ok(())
+    }
+}
+
 pub fn audio_ext(path: &Path) -> Option<&str> {
     let ext = path.extension()?.to_str()?;
-    ["mp3", "m4a", "aac", "wav", "ogg", "flac", "mp4", "alac"]
-        .into_iter()
-        .find(|k| ext.eq_ignore_ascii_case(k))
+    [
+        "mp3", "m4a", "m4b", "aac", "wav", "ogg", "flac", "mp4", "alac",
+    ]
+    .into_iter()
+    .find(|k| ext.eq_ignore_ascii_case(k))
 }
 pub fn file_stamp(path: &Path) -> Result<String> {
     let m = path.metadata()?;
@@ -31,6 +77,7 @@ pub struct TrackInfo<'a> {
     pub secs: Option<u32>,
     pub size: u64,
     pub digest: &'a str,
+    pub category: u8,
 }
 
 /// The source path is never sent to another machine. A downloaded name is
@@ -41,17 +88,55 @@ pub fn staging(root: &Path) -> Result<NamedTempFile> {
 }
 
 impl Store {
+    /// Include followed episodes before download, even if the feed omitted dates.
+    pub fn podcast_cards(&self) -> Result<Vec<Episode>> {
+        self.query_episodes("WHERE f.kind='podcast' AND e.local_path IS NULL AND e.audio_id IS NULL AND e.device_path IS NULL ORDER BY COALESCE(e.published_at,e.created_at) DESC, e.id DESC LIMIT 1000",[])
+    }
     pub fn library(&self) -> Result<Vec<Episode>> {
         self.query_episodes(
             "WHERE e.local_path IS NOT NULL OR e.device_path IS NOT NULL OR e.audio_id IS NOT NULL
-            ORDER BY COALESCE(e.downloaded_at,e.sent_at,e.created_at) DESC,e.id DESC",
+            ORDER BY e.created_at DESC,e.id DESC",
             [],
         )
     }
+    pub fn unclassified_backups(&self) -> Result<Vec<Vec<u8>>> {
+        let db = self.conn();
+        let mut q = db.prepare("SELECT body FROM audio_files WHERE digest IN (SELECT audio_id FROM episodes WHERE audio_kind IS NULL) AND confirmed=1")?;
+        Ok(q.query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    /// Count acknowledged audio manifests, never the number of messages
+    /// sent during an incremental sync. Count files shared by digest only once.
+    pub fn backup_counts(&self) -> Result<(usize, usize, usize)> {
+        Ok(self.conn().query_row(
+            "SELECT
+             (SELECT count(*) FROM audio_files WHERE confirmed=1),
+             count(*), count(*) FILTER(WHERE audio_id IN
+                (SELECT digest FROM audio_files WHERE confirmed=1))
+             FROM episodes WHERE local_path IS NOT NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    }
+
     pub fn download_counts(&self) -> Result<(usize, usize)> {
         Ok(self.conn().query_row("SELECT count(*) FILTER (WHERE state IN ('queued','downloading','processing')), count(*) FILTER (WHERE state='failed') FROM episodes",[], |r|Ok((r.get(0)?,r.get(1)?)))?)
     }
 
+    /// Remove a managed download only if the catalog and file still match
+    /// what was verified before the device-specific confirmation completed.
+    pub fn remove_verified_download(&self, e: &Episode) -> Result<()> {
+        let path = e.local_path.as_ref().context("Missing download")?;
+        let stamp = file_stamp(path)?;
+        ensure!(e.library.file_stamp.as_ref() == Some(&stamp));
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        ensure!(tx.execute("UPDATE episodes SET state='available', local_path=NULL, pinned=0, file_stamp=NULL WHERE id=?1 AND audio_id=?2 AND local_path=?3 AND file_stamp=?4 AND pinned=1 AND (device_path IS NOT NULL OR EXISTS (SELECT 1 FROM audio_files WHERE digest=?2 AND confirmed=1))",
+          params![e.id,e.library.audio_id,path.to_string_lossy(),stamp])?==1,"Track changed");
+        fs::remove_file(path)?;
+        tx.commit()?;
+        Ok(())
+    }
     pub fn detach_phone(&self, id: EpisodeId) -> Result<()> {
         // Retain the path but do not put it straight back into the send queue.
         self.conn().execute("UPDATE episodes SET device_path=NULL,remove_pending=0,sent_at=NULL,state='available' WHERE id=?1",[id])?;
@@ -168,6 +253,22 @@ impl Store {
             secs: Some(info.duration_secs),
             size,
             digest: hash.as_str(),
+            category: if ext == "m4b"
+                || source
+                    .ancestors()
+                    .filter_map(Path::file_name)
+                    .any(|v| v.eq_ignore_ascii_case("Audiobooks"))
+            {
+                2
+            } else if source
+                .ancestors()
+                .filter_map(Path::file_name)
+                .any(|v| v.eq_ignore_ascii_case("Podcasts"))
+            {
+                1
+            } else {
+                0
+            },
         };
         self.keep_file(tmp, ext, &track, None)
     }
@@ -233,11 +334,15 @@ fn insert_missing(tx: &rusqlite::Transaction<'_>, t: &TrackInfo<'_>) -> Result<E
         )
         .optional()?
     {
+        tx.execute(
+            "UPDATE episodes SET audio_kind=? WHERE id=? AND audio_kind IS NULL",
+            params![t.category, id],
+        )?;
         return Ok(id);
     }
     tx.execute(
-        "INSERT INTO episodes(guid,title,artist,duration_secs,size_bytes,audio_id,created_at)
-        VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        "INSERT INTO episodes(guid,title,artist,duration_secs,size_bytes,audio_id,created_at,audio_kind)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         params![
             format!("audio:{}", t.digest),
             t.title,
@@ -245,7 +350,8 @@ fn insert_missing(tx: &rusqlite::Transaction<'_>, t: &TrackInfo<'_>) -> Result<E
             t.secs,
             t.size,
             t.digest,
-            now()
+            now(),
+            t.category
         ],
     )?;
     Ok(tx.last_insert_rowid())
@@ -305,6 +411,46 @@ impl Store {
 mod tests {
     use super::*;
     #[test]
+    fn classification_keeps_source_data_and_applies_to_future_tracks() -> Result<()> {
+        let db = Store::open_in_memory()?;
+        let t = TrackInfo {
+            title: "One",
+            artist: "Åsa  Nord",
+            secs: None,
+            size: 5,
+            digest: "one",
+            category: 0,
+        };
+        db.remember_backup(&t, b"first", None)?;
+        let first = db.library()?[0].id;
+        assert_eq!(db.backup_counts()?, (1, 0, 0));
+        db.set_category(first, true, Some(1))?;
+        db.remember_backup(
+            &TrackInfo {
+                digest: "two",
+                title: "Two",
+                artist: " åsa nord ",
+                ..t
+            },
+            b"second",
+            None,
+        )?;
+        let second = db.library()?[0].id;
+        assert_ne!(first, second);
+        assert!(db.library()?.iter().all(|e| e.audio_category() == 1));
+        db.set_category(second, false, Some(2))?;
+        db.set_category(first, true, None)?;
+        assert_eq!(db.episode(first)?.unwrap().audio_category(), 0);
+        assert_eq!(db.episode(second)?.unwrap().audio_category(), 2);
+        db.set_category(second, false, None)?;
+        assert_eq!(db.episode(second)?.unwrap().audio_category(), 0);
+        assert_eq!(db.backup_counts()?, (2, 0, 0));
+        assert!(db.set_category(first, false, Some(3)).is_err());
+        assert!(artist_key("  Unknown   Artist ").is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn restore_does_not_overwrite_or_create_a_phantom_download() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = Store::open_in_memory()?;
@@ -314,16 +460,35 @@ mod tests {
             secs: None,
             size: 5,
             digest: "abc",
+            category: 2,
         };
         db.remember_backup(&track, b"manifest", None)?;
         let ep = db.library()?.pop().unwrap();
         assert!(ep.local_path.is_none() && ep.library.stored);
+        assert_eq!(ep.audio_category(), 2);
+        let other = TrackInfo {
+            category: 1,
+            digest: "second",
+            title: "Podcast",
+            ..track
+        };
+        db.remember_backup(&other, b"other", None)?;
+        let order = || {
+            db.library()
+                .unwrap()
+                .into_iter()
+                .map(|t| (t.id, t.audio_category()))
+                .collect::<Vec<_>>()
+        };
+        let before = order();
+        assert_eq!(before[0].1, 1);
         fs::write(dir.path().join("Test.mp3"), b"original")?;
         let t = staging(dir.path())?;
         assert!(db.keep_file(t, "mp3", &track, Some(ep.id)).is_err());
         let mut t = staging(dir.path())?;
         io::Write::write_all(&mut t, b"audio")?;
         db.keep_file(t, "mp3", &track, Some(ep.id))?;
+        assert_eq!(order(), before, "download must not reorder the library");
         assert!(
             db.pending_for_device()?.is_empty(),
             "saving offline must not trigger a phone transfer"
@@ -334,8 +499,41 @@ mod tests {
         db.detach_phone(ep.id)?;
         let ep = db.library()?.pop().unwrap();
         assert!(ep.library.pinned && ep.library.liked);
+        let mut test = ep.clone();
+        test.library.category = Some(0);
+        test.duration_secs = Some(60 * 60);
+        assert_eq!(test.resume_ms(), 0, "even long music starts at zero");
+        for kind in [1, 2] {
+            test.library.category = Some(kind);
+            assert_eq!(test.resume_ms(), 12345);
+        }
         assert_eq!(ep.resume_ms(), 12345);
-        assert_eq!(fs::read(ep.local_path.unwrap())?, b"audio");
+        let local = ep.local_path.as_ref().unwrap();
+        assert_eq!(fs::read(local)?, b"audio");
+        db.conn()
+            .execute("UPDATE audio_files SET confirmed=0 WHERE digest='abc'", [])?;
+        assert!(
+            db.remove_verified_download(&ep).is_err(),
+            "keep the last copy"
+        );
+        assert!(local.is_file());
+        db.conn()
+            .execute("UPDATE audio_files SET confirmed=1 WHERE digest='abc'", [])?;
+        db.remove_verified_download(&ep)?;
+        assert!(!local.exists());
+        assert_eq!(order(), before);
+        let saved = db.episode(ep.id)?.unwrap();
+        assert!(saved.local_path.is_none() && saved.library.stored && saved.library.liked);
+        assert_eq!(saved.resume_ms(), ep.resume_ms());
+
+        let mut t = staging(dir.path())?;
+        io::Write::write_all(&mut t, b"audio")?;
+        db.keep_file(t, "mp3", &track, Some(ep.id))?;
+        let replaced = db.episode(ep.id)?.unwrap();
+        let path = replaced.local_path.as_ref().unwrap();
+        fs::write(path, b"edited")?;
+        assert!(db.remove_verified_download(&replaced).is_err());
+        assert_eq!(fs::read(path)?, b"edited");
         assert_eq!(fs::read(dir.path().join("Test.mp3"))?, b"original");
         Ok(())
     }

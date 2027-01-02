@@ -494,13 +494,7 @@ impl Engine {
     }
 
     pub fn playback_paths(&self) -> Result<Vec<String>> {
-        Ok(self
-            .inner
-            .store
-            .with_local_or_device()?
-            .into_iter()
-            .filter_map(|e| e.device_path)
-            .collect())
+        self.inner.store.playback_paths()
     }
     pub fn import_checkpoints(&self, states: &HashMap<String, PlaybackCheckpoint>) -> Result<()> {
         if self.inner.store.apply_checkpoints(states)? {
@@ -863,6 +857,18 @@ impl Engine {
         inner.remove_local_or_failed(&episode);
         inner.emit(Event::EpisodesChanged);
         inner.emit(Event::FeedsChanged);
+    }
+
+    /// Explicit last-copy deletion after the user confirmed this exact file.
+    pub fn delete_single_download(&self, shown: &Episode, stamp: &str) -> Result<()> {
+        self.inner.store.delete_single_download(
+            shown,
+            stamp,
+            &[self.settings().library_dir, self.data_dir().join("outbox")],
+        )?;
+        self.inner.emit(Event::EpisodesChanged);
+        self.inner.emit(Event::FeedsChanged);
+        Ok(())
     }
 
     /// Remove every failed download from the list (one-offs are deleted;

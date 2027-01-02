@@ -1,4 +1,4 @@
-//! The title bar and the left-hand column: views, subscriptions, the phone.
+//! Title bar, library navigation and Discover sources.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 
@@ -13,7 +13,7 @@ use lytt_core::{Feed, Playlist};
 use crate::app::{Lytt, Selection};
 use crate::format;
 
-pub const SIDEBAR_WIDTH: f32 = 256.0;
+pub const SIDEBAR_WIDTH: f32 = 196.0;
 
 /// A square cover image, or the show's initial when there is none.
 pub fn cover(image: Option<&std::path::Path>, title: &str, side: f32, cx: &App) -> AnyElement {
@@ -45,6 +45,48 @@ impl Lytt {
     pub(crate) fn render_title_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let refreshing = self.refreshing > 0;
+        let phone = self.phone_connected();
+        let home = self.player.catalog.online();
+        let status_button = |id: &'static str, symbol, connected: bool, hint: String, page| {
+            div()
+                .relative()
+                .child(
+                    Button::new(id)
+                        .cursor_pointer()
+                        .ghost()
+                        .small()
+                        .icon(crate::icons::icon(symbol))
+                        .tooltip(hint)
+                        .on_click(cx.listener(move |this, _, _, cx| this.preferences(page, cx))),
+                )
+                .when(connected, |wrap| {
+                    wrap.child(
+                        div()
+                            .absolute()
+                            .right_0()
+                            .bottom_0()
+                            .size_2()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.background)
+                            .bg(rgb(if theme.is_dark() { 0x30a46c } else { 0x15803d })),
+                    )
+                })
+        };
+        let phone_tip = if phone {
+            format!("Phone connected · {}", format::device_line(&self.device))
+        } else if self.paired_peers.is_empty() {
+            "Pair a phone".into()
+        } else {
+            "Phone offline".into()
+        };
+        let home_tip = if home {
+            "Heim audio connected"
+        } else if self.player.catalog.home.enabled() {
+            "Heim audio offline"
+        } else {
+            "Connect Heim audio"
+        };
         TitleBar::new()
             .child(
                 h_flex()
@@ -61,6 +103,28 @@ impl Lytt {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Lytt"),
+                    )
+                    .child(div().w(px(1.)).h_4().mx_1().bg(theme.border))
+                    .child(
+                        h_flex()
+                            .id("connection-status")
+                            .gap_1()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(status_button(
+                                "phone-status",
+                                crate::icons::LyttIcon::Smartphone,
+                                phone,
+                                phone_tip,
+                                crate::settings::Page::Phone,
+                            ))
+                            .child(status_button(
+                                "home-status",
+                                crate::icons::LyttIcon::Home,
+                                home,
+                                home_tip.into(),
+                                crate::settings::Page::Heim,
+                            )),
                     ),
             )
             .child(
@@ -77,15 +141,16 @@ impl Lytt {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         Button::new("add")
-                            .primary()
+                            .cursor_pointer()
+                            .ghost()
                             .small()
                             .icon(crate::icons::icon(crate::icons::LyttIcon::Plus))
-                            .label("Add")
                             .tooltip("Add a podcast, channel or link (Ctrl+N)")
                             .on_click(cx.listener(|this, _, window, cx| this.open_add(window, cx))),
                     )
                     .child(
                         Button::new("refresh")
+                            .cursor_pointer()
                             .ghost()
                             .small()
                             .map(|button| {
@@ -104,6 +169,7 @@ impl Lytt {
                     )
                     .child(
                         Button::new("settings")
+                            .cursor_pointer()
                             .ghost()
                             .small()
                             .icon(crate::icons::icon(crate::icons::LyttIcon::Settings))
@@ -116,60 +182,80 @@ impl Lytt {
     }
 
     pub(crate) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let downloads_badge =
-            (self.download_counts.0 > 0).then(|| self.download_counts.0.to_string());
-        // Build the pieces that need `cx` mutably before borrowing the theme.
-        let library = self
-            .nav_item(
-                "nav-library",
-                crate::icons::LyttIcon::Headphones,
-                "Library",
-                None,
-                Selection::Library,
-                cx,
-            )
-            .into_any_element();
-        let queue = self
-            .nav_item(
-                "nav-queue",
-                crate::icons::LyttIcon::Queue,
-                "Queue",
-                (!self.player.queue.is_empty()).then(|| self.player.queue.len().to_string()),
-                Selection::Queue,
-                cx,
-            )
-            .into_any_element();
-        let latest = self
-            .nav_item(
-                "nav-latest",
-                crate::icons::LyttIcon::Sparkles,
+        use crate::icons::LyttIcon as I;
+        let mut nav = v_flex().p_2().gap_0p5();
+        for (id, picture, label, page) in [
+            ("music", I::Music, "Music", Selection::Music),
+            ("artists", I::Headphones, "Artists", Selection::Artists),
+            ("podcasts", I::AudioLines, "Podcasts", Selection::Podcasts),
+            ("books", I::Book, "Audiobooks", Selection::Audiobooks),
+            ("playlists", I::Queue, "Playlists", Selection::Playlists),
+        ] {
+            nav = nav.child(self.nav_item(id, picture, label, None, page, cx));
+        }
+        let (active, failed) = self.download_counts;
+        let list = v_flex()
+            .id("sidebar-feeds")
+            .flex_1()
+            .min_h_0()
+            .px_2()
+            .pb_2()
+            .gap_0p5()
+            .overflow_y_scrollbar()
+            .child(self.nav_item(
+                "discover",
+                I::Sparkles,
                 "Discover",
-                None,
+                (active + failed > 0).then(|| (active + failed).to_string()),
                 Selection::Latest,
                 cx,
-            )
-            .into_any_element();
-        let downloads = self
-            .nav_item(
-                "nav-downloads",
-                crate::icons::LyttIcon::ArrowDownToLine,
-                "Downloads",
-                downloads_badge,
-                Selection::Phone,
-                cx,
-            )
-            .into_any_element();
-        let mut playlist_items = Vec::with_capacity(self.playlists.len());
-        for pl in &self.playlists {
-            playlist_items.push(self.playlist_item(pl, cx).into_any_element());
-        }
-        let mut feed_items = Vec::with_capacity(self.feeds.len());
-        for feed in &self.feeds {
-            feed_items.push(self.feed_item(feed, cx).into_any_element());
-        }
-        let device_card = self.render_device_card(cx).into_any_element();
+            ))
+            .when(!self.feeds.is_empty(), |list| {
+                let open = self.sources_open;
+                let hover = cx.theme().sidebar_accent;
+                list.child(
+                    h_flex()
+                        .id("toggle-sources")
+                        .cursor_pointer()
+                        .px_2()
+                        .h_8()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .rounded_md()
+                        .hover(|s| s.bg(hover))
+                        .child(crate::icons::icon(if open { I::Down } else { I::Right }).size_4())
+                        .child(div().flex_1().child("Sources"))
+                        .child(self.feeds.len().to_string())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sources_open = !this.sources_open;
+                            let _ = this.engine.library_store().set_note(
+                                "sources-open",
+                                if this.sources_open { "true" } else { "false" },
+                            );
+                            cx.notify()
+                        })),
+                )
+                .when(open, |list| {
+                    list.children(
+                        self.feeds
+                            .iter()
+                            .map(|feed| self.feed_item(feed, cx).into_any_element())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+            })
+            .when(!self.playlists.is_empty(), |list| {
+                list.child(div().mx_2().my_2().h(px(1.)).bg(cx.theme().sidebar_border))
+                    .child(
+                        v_flex().id("sidebar-playlists").gap_0p5().children(
+                            self.playlists
+                                .iter()
+                                .map(|pl| self.playlist_item(pl, cx).into_any_element()),
+                        ),
+                    )
+            });
         let theme = cx.theme();
-
         v_flex()
             .w(px(SIDEBAR_WIDTH))
             .flex_none()
@@ -177,77 +263,62 @@ impl Lytt {
             .bg(theme.sidebar)
             .border_r_1()
             .border_color(theme.sidebar_border)
-            .child(
-                v_flex()
-                    .p_2()
-                    .gap_0p5()
-                    .child(library)
-                    .child(queue)
-                    .child(downloads),
-            )
-            .child(
-                h_flex()
-                    .px_4()
-                    .pt_3()
-                    .pb_1()
-                    .items_center()
-                    .justify_between()
-                    .child(crate::theme::mono_eyebrow("Playlists", cx))
-                    .child(
-                        Button::new("new-playlist")
-                            .ghost()
-                            .xsmall()
-                            .icon(crate::icons::icon(crate::icons::LyttIcon::Plus))
-                            .tooltip("Create a new playlist")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let engine = this.engine.clone();
-                                crate::dialogs::prompt_text(
-                                    window,
-                                    cx,
-                                    "New playlist",
-                                    "Playlist name",
-                                    "",
-                                    "Create",
-                                    move |name, _, _| {
-                                        engine.create_playlist(name);
-                                    },
-                                );
-                            })),
-                    ),
-            )
-            .when(!playlist_items.is_empty(), |col| {
-                col.child(v_flex().px_2().pb_1().gap_0p5().children(playlist_items))
+            .child(nav)
+            .child(div().mx_4().mb_2().h(px(1.)).bg(theme.sidebar_border))
+            .child(list)
+    }
+
+    pub(crate) fn playlists_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let add = Button::new("new-playlist")
+            .cursor_pointer()
+            .primary()
+            .small()
+            .label("New playlist")
+            .icon(crate::icons::icon(crate::icons::LyttIcon::Plus))
+            .on_click(cx.listener(|this, _, window, cx| {
+                let engine = this.engine.clone();
+                crate::dialogs::prompt_text(
+                    window,
+                    cx,
+                    "New playlist",
+                    "Playlist name",
+                    "",
+                    "Create",
+                    move |name, _, _| {
+                        engine.create_playlist(name);
+                    },
+                );
+            }))
+            .into_any_element();
+        let subtitle = format::count(self.playlists.len(), "playlist", "playlists");
+        let items = self
+            .playlists
+            .iter()
+            .map(|pl| self.playlist_item(pl, cx).into_any_element())
+            .collect::<Vec<_>>();
+        let empty = items.is_empty();
+        v_flex()
+            .size_full()
+            .child(self.plain_header("Playlists", subtitle, vec![add], cx))
+            .when(empty, |col| {
+                col.child(self.empty_note(
+                    crate::icons::LyttIcon::Queue,
+                    "Create a playlist, then right-click a track to add it.",
+                    cx,
+                ))
             })
-            .child(v_flex().px_2().pt_2().child(latest))
-            .child(
-                div()
-                    .px_4()
-                    .pt_3()
-                    .pb_1()
-                    .child(crate::theme::mono_eyebrow("Subscriptions", cx)),
-            )
-            .child(
-                v_flex()
-                    .id("feeds")
-                    .flex_1()
-                    .min_h_0()
-                    .px_2()
-                    .pb_2()
-                    .gap_0p5()
-                    .overflow_y_scrollbar()
-                    .when(self.feeds.is_empty(), |list| {
-                        list.child(
-                            div()
-                                .px_2()
-                                .py_2()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child("Nothing yet. Add a podcast to get started."),
-                        )
-                    })
-                    .children(feed_items),
-            )
-            .child(device_card)
+            .when(!empty, |col| {
+                col.child(
+                    v_flex()
+                        .id("playlist-list")
+                        .p_4()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .children(items),
+                )
+            })
+            .into_any_element()
     }
 
     fn nav_item(
@@ -260,7 +331,8 @@ impl Lytt {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
-        let active = self.selection == target;
+        let active = self.selection == target
+            || (target == Selection::Artists && matches!(self.selection, Selection::Artist(_)));
         h_flex()
             .id(id)
             .h_8()
@@ -294,7 +366,10 @@ impl Lytt {
                         .child(badge),
                 )
             })
-            .on_click(cx.listener(move |this, _, _, cx| this.select(target, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.focus.focus(window, cx);
+                this.select(target, cx);
+            }))
     }
 
     fn playlist_item(&self, pl: &Playlist, cx: &mut Context<Self>) -> impl IntoElement {
@@ -305,6 +380,7 @@ impl Lytt {
         h_flex()
             .id(("playlist", id as u64))
             .h_8()
+            .flex_none()
             .px_2()
             .gap_2()
             .items_center()
@@ -389,145 +465,5 @@ impl Lytt {
                 )
             })
             .on_click(cx.listener(move |this, _, _, cx| this.select(Selection::Feed(id), cx)))
-    }
-
-    /// The paired Phone over Iroh 1.7 P2P: connection status, QR pairing entry,
-    /// and transfer progress.
-    fn render_device_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let connected = self.phone_connected();
-        let paired = !self.paired_peers.is_empty();
-        let dot_color = if connected {
-            rgb(0x22C55E).into()
-        } else if paired {
-            theme.warning
-        } else {
-            theme.muted_foreground.opacity(0.45)
-        };
-
-        let status_line = if connected {
-            format::device_line(&self.device)
-        } else if paired {
-            if self.sync_status.direct_only {
-                "Waiting · Local only".to_string()
-            } else {
-                "Waiting for phone".to_string()
-            }
-        } else {
-            "Not paired".to_string()
-        };
-
-        let peer_title = "Phone";
-        let home = &self.player.catalog;
-        let detail = if home.online() {
-            "Audio connected"
-        } else if home.home.enabled() {
-            "Checking connection"
-        } else if home.home.configured() {
-            "Audio paused"
-        } else {
-            "Optional backup"
-        };
-        v_flex()
-            .m_2()
-            .p_3()
-            .gap_2p5()
-            .rounded(theme.radius_lg)
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
-            .child(
-                h_flex()
-                    .gap_2p5()
-                    .items_center()
-                    .child(
-                        div()
-                            .relative()
-                            .child(
-                                crate::icons::icon(crate::icons::LyttIcon::Smartphone)
-                                    .size_5()
-                                    .text_color(if connected {
-                                        theme.foreground
-                                    } else {
-                                        theme.muted_foreground
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom_0()
-                                    .right_0()
-                                    .size(px(7.))
-                                    .rounded_full()
-                                    .bg(dot_color),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate()
-                                    .child(peer_title),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .truncate()
-                                    .child(status_line),
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2p5()
-                    .items_center()
-                    .child(
-                        crate::icons::icon(crate::icons::LyttIcon::Home)
-                            .size_5()
-                            .text_color(theme.muted_foreground),
-                    )
-                    .child(
-                        v_flex()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Heim"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(detail),
-                            ),
-                    ),
-            )
-            .child(
-                Button::new("connected-apps")
-                    .small()
-                    .ghost()
-                    .w_full()
-                    .label("Connected devices & apps")
-                    .on_click(cx.listener(|this, _, _, cx| this.select(Selection::Settings, cx))),
-            )
-            .when(!paired, |card| {
-                card.child(
-                    Button::new("pair-phone-sidebar")
-                        .primary()
-                        .small()
-                        .w_full()
-                        .icon(crate::icons::icon(crate::icons::LyttIcon::QrCode))
-                        .label("Pair phone")
-                        .tooltip("Show QR code to pair over Iroh P2P")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.start_pairing(window, cx)),
-                        ),
-                )
-            })
     }
 }

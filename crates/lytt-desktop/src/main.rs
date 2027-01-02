@@ -7,17 +7,23 @@ mod catalog;
 mod content;
 mod dialogs;
 mod format;
+mod handoff;
 mod icons;
 mod iroh_peer;
+mod keys;
 mod library;
 #[cfg(test)]
 mod library_tests;
 mod logging;
 mod player;
+mod queue;
 mod row;
+mod search;
 mod settings;
 mod sidebar;
+mod storage;
 mod theme;
+mod track_menu;
 
 use std::sync::Arc;
 
@@ -118,7 +124,6 @@ fn main() {
         })
         .detach();
         theme::install(cx, engine.settings().theme);
-        app::bind_keys(cx);
 
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

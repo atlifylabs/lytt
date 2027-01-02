@@ -86,6 +86,7 @@ class LyttSyncService : Service() {
         releaseMulticastLock()
         val n = node
         node = null
+        PlaybackLink.disconnect()
         scope.cancel()
         if (n != null) {
             SharedAudio.detach(n)
@@ -199,8 +200,23 @@ class LyttSyncService : Service() {
     private fun startStatusTicker() {
         scope.launch {
             while (true) {
-                delay(1000L)
                 refreshSnapshot()
+                delay(1000L)
+            }
+        }
+        // Polling a peer must never block that peer's incoming control request.
+        scope.launch {
+            while (true) {
+                val connected = _syncState.value.connectedCount > 0
+                if (node != null) PlaybackLink.poll(applicationContext, connected)
+                delay(if (connected) 500L else 2000L)
+            }
+        }
+        scope.launch(Dispatchers.Main.immediate) {
+            while (true) {
+                val connected = _syncState.value.connectedCount > 0
+                if (connected) node?.let { active -> runCatching { PlaybackLink.tick(active) } }
+                delay(if (connected) 250L else 1000L)
             }
         }
     }

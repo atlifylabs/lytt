@@ -14,7 +14,7 @@ use lytt_sync::LyttSyncNode;
 
 use std::{
     fs::File,
-    io::{self, Read, Seek},
+    io::{self, Read, Seek, Write},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -29,6 +29,7 @@ trait Metadata {
 impl Metadata for Backup {
     fn info<'a>(&'a self, digest: &'a str) -> TrackInfo<'a> {
         TrackInfo {
+            category: self.category,
             title: &self.title,
             artist: &self.artist,
             secs: self.secs,
@@ -58,14 +59,44 @@ async fn exchange(home: &Home, db: &Store) -> Result<Report> {
     Ok(report)
 }
 
+#[derive(Clone, Copy)]
+enum Upload {
+    All,
+    None,
+}
+
+#[cfg(test)]
 pub(crate) async fn backup(home: &Home, db: &Store, on_connected: impl FnOnce()) -> Result<Report> {
+    sync_audio(home, db, Upload::All, on_connected).await
+}
+
+async fn sync_audio(
+    home: &Home,
+    db: &Store,
+    upload: Upload,
+    on_connected: impl FnOnce(),
+) -> Result<Report> {
     let mut report = exchange(home, db).await?;
     // Existing backups can still play if a later upload hits the quota.
     on_connected();
+    if matches!(upload, Upload::None) {
+        return Ok(report);
+    }
     let files = home.files().await?;
     let mut uploaded = 0;
     let mut failure = None;
-    for e in db.library()? {
+    let mut failures = 0;
+    // A pair of unreadable files should not starve the rest of the library.
+    let mut items = db.library()?;
+    let cursor = db
+        .note("backup-cursor")?
+        .and_then(|s| s.parse::<i64>().ok());
+    if let Some(id) = cursor
+        && let Some(i) = items.iter().position(|e| e.id == id)
+    {
+        items.rotate_left(i + 1);
+    }
+    for e in items {
         let Some(path) = &e.local_path else { continue };
         let Some(ext) = library::audio_ext(path) else {
             continue;
@@ -98,7 +129,7 @@ pub(crate) async fn backup(home: &Home, db: &Store, on_connected: impl FnOnce())
                 "file changed during backup"
             );
             let entry = Backup {
-                category: u8::from(e.is_podcast_like()),
+                category: e.source_category(),
                 title: label(&e.title),
                 artist: label(e.by()),
                 ext: ext.into(),
@@ -116,7 +147,11 @@ pub(crate) async fn backup(home: &Home, db: &Store, on_connected: impl FnOnce())
             Ok(()) => uploaded += 1,
             Err(err) => {
                 failure = Some(err);
-                break;
+                failures += 1;
+                if failures >= 2 {
+                    let _ = db.set_note("backup-cursor", &e.id.to_string());
+                    break;
+                }
             }
         }
     }
@@ -138,18 +173,37 @@ pub trait Input: Read + Seek + Send + Sync {}
 impl<T: Read + Seek + Send + Sync> Input for T {}
 pub struct Track {
     pub input: Box<dyn Input>,
+    pub buffered: Option<atlify_heim::files::BufferedRanges>,
     pub source: Source,
     ext: String,
     pub size: u64,
     digest: Option<[u8; 32]>,
 }
 impl Track {
-    pub(crate) fn keep(mut self, root: &Path, db: &Store, e: &Episode) -> Result<()> {
+    pub(crate) fn keep(
+        mut self,
+        root: &Path,
+        db: &Store,
+        e: &Episode,
+        mut progress: impl FnMut(usize),
+    ) -> Result<()> {
         ensure!(self.source != Source::Local, "already downloaded");
         let mut tmp = library::staging(root)?;
+        let mut block = vec![0; 128 * 1024];
+        let mut copied = 0;
+        while copied < self.size {
+            let n = self.input.read(&mut block)?;
+            ensure!(
+                n != 0 && copied + n as u64 <= self.size,
+                "incomplete download"
+            );
+            tmp.write_all(&block[..n])?;
+            copied += n as u64;
+            progress((copied * 100 / self.size) as usize);
+        }
         ensure!(
-            io::copy(&mut self.input, tmp.as_file_mut())? == self.size,
-            "incomplete download"
+            self.input.read(&mut block[..1])? == 0,
+            "unexpected extra audio"
         );
         let digest = blake3::Hasher::new()
             .update_reader(tmp.reopen()?)?
@@ -162,6 +216,7 @@ impl Track {
             tmp,
             &self.ext,
             &TrackInfo {
+                category: e.source_category(),
                 title: &e.title,
                 artist: e.by(),
                 secs: e.duration_secs,
@@ -182,8 +237,10 @@ pub(crate) fn from_home(home: &Home, rt: Arc<Runtime>, data: &[u8]) -> Result<Tr
         let f = files.lock().unwrap_or_else(|e| e.into_inner());
         rt.block_on(f.part(&backup.file, idx))
             .map_err(io::Error::other)
-    })?;
+    })?
+    .with_cache_parts(8);
     Ok(Track {
+        buffered: Some(reader.buffered()),
         input: Box::new(reader),
         source: Source::Home,
         ext: backup.ext,
@@ -195,31 +252,54 @@ pub(crate) fn from_home(home: &Home, rt: Arc<Runtime>, data: &[u8]) -> Result<Tr
 pub struct Catalog {
     pub engine: Engine,
     pub home: Home,
-    node: LyttSyncNode,
-    rt: Arc<Runtime>,
+    pub(crate) node: LyttSyncNode,
+    pub(crate) rt: Arc<Runtime>,
     last_sync: Arc<Mutex<Option<Instant>>>,
+    sync_lock: Arc<Mutex<()>>,
     phone: Arc<Mutex<Phone>>,
 }
 impl Catalog {
     pub fn new(engine: Engine, dir: &Path, node: LyttSyncNode, rt: Arc<Runtime>) -> Self {
+        let home = Home::new(&dir.join("audio"), atlify_heim::App::LyttMedia);
+        // Older desktops backed up all imports whenever audio was enabled.
+        // Preserve that choice once. New connections start with automatic backup off.
+        let mut settings = engine.settings();
+        if settings.backup_all.is_none() {
+            settings.backup_all = Some(home.enabled());
+            engine.update_settings(settings);
+        }
+        let _ = node.storage_plan(engine.settings().backup_all == Some(true));
         Self {
             engine,
-            home: Home::new(&dir.join("audio"), atlify_heim::App::LyttMedia),
+            home,
             node,
             rt,
             last_sync: Default::default(),
+            sync_lock: Default::default(),
             phone: Default::default(),
         }
     }
     pub fn sync(&self) -> Result<Report> {
+        let plan = self.node.storage_plan(false)?;
+        self.run_sync(if plan.backup_all {
+            Upload::All
+        } else {
+            Upload::None
+        })
+    }
+    fn run_sync(&self, upload: Upload) -> Result<Report> {
+        let _guard = self.sync_lock.lock().unwrap();
         let mut connected = false;
-        let result = self
-            .rt
-            .block_on(backup(&self.home, self.engine.library_store(), || {
+        let result = self.rt.block_on(sync_audio(
+            &self.home,
+            self.engine.library_store(),
+            upload,
+            || {
                 connected = true;
                 *self.last_sync.lock().unwrap() = Some(Instant::now());
                 self.engine.library_changed();
-            }));
+            },
+        ));
         *self.last_sync.lock().unwrap() = connected.then(Instant::now);
         self.engine.library_changed();
         result
@@ -238,7 +318,7 @@ impl Catalog {
             home_online: e.library.stored && self.online(),
         }
     }
-    fn peer(&self, path: &str) -> Result<Track> {
+    fn peer(&self, path: &str, home_available: bool) -> Result<Track> {
         let rel = path
             .strip_prefix("/storage/emulated/0/")
             .or_else(|| path.strip_prefix("/sdcard/"))
@@ -246,14 +326,18 @@ impl Catalog {
         let ext = library::audio_ext(Path::new(rel))
             .context("unknown audio format")?
             .to_owned();
-        let mut audio = self.rt.block_on(self.node.open_audio(rel))?;
+        let mut audio = self
+            .rt
+            .block_on(self.node.try_peer_audio(rel, home_available))?;
         let size = audio.size();
         ensure!(size <= MAX_FILE, "file too large");
         let rt = self.rt.clone();
         let reader = RangeReader::new(size, move |idx| {
             rt.block_on(audio.part(idx)).map_err(io::Error::other)
-        })?;
+        })?
+        .with_cache_parts(8);
         Ok(Track {
+            buffered: Some(reader.buffered()),
             input: Box::new(reader),
             source: Source::Peer,
             ext,
@@ -269,6 +353,7 @@ impl Catalog {
         {
             return Ok(Track {
                 size: f.metadata()?.len(),
+                buffered: None,
                 input: Box::new(f),
                 source: Source::Local,
                 ext: String::new(),
@@ -278,7 +363,7 @@ impl Catalog {
         if status.peer_online
             && let Some(p) = self.phone_path(e)
         {
-            match self.peer(&p) {
+            match self.peer(&p, status.home_online) {
                 Ok(mut track) => {
                     if let Some(hash) = e.library.audio_id.as_ref() {
                         track.digest = Some(*blake3::Hash::from_hex(hash)?.as_bytes());
@@ -296,12 +381,16 @@ impl Catalog {
         }
         bail!("Reconnect the player or sync Lytt audio in Settings")
     }
-    pub fn download(&self, e: &Episode) -> Result<()> {
+    pub fn download(&self, e: &Episode, progress: impl FnMut(usize)) -> Result<()> {
         self.open(e)?.keep(
             &self.engine.settings().library_dir,
             self.engine.library_store(),
             e,
+            progress,
         )?;
+        if let Some(hash) = &e.library.audio_id {
+            self.node.exclude_download(hash, false)?;
+        }
         let _ = self
             .engine
             .library_store()
@@ -326,9 +415,117 @@ impl Catalog {
         let t = phone.tracks.get(e.library.audio_id.as_ref()?)?;
         Some(format!("Shared/{}", name(t)))
     }
+    pub fn phone_download(&self, e: &Episode) -> bool {
+        let Some(id) = &e.library.audio_id else {
+            return false;
+        };
+        let phone = self.phone.lock().unwrap();
+        phone.endpoint.is_some()
+            && phone.endpoint == self.node.status().active_peer_id
+            && phone.tracks.get(id).is_some_and(|t| t.relative.is_none())
+    }
+    pub fn automatic_candidate(&self, plan: &lytt_sync::StoragePlan) -> Result<Option<Episode>> {
+        if !plan.automatic {
+            return Ok(None);
+        }
+        let library = self.engine.library_store().library()?;
+        let excluded = self.node.excluded_downloads()?;
+        let used = library
+            .iter()
+            .filter_map(|e| e.local_path.as_ref()?.metadata().ok())
+            .fold(0u64, |n, m| n.saturating_add(m.len()));
+        let folder = self.engine.settings().library_dir;
+        // The first download creates the library directory.
+        let volume = folder
+            .ancestors()
+            .find(|p| p.is_dir())
+            .context("Library volume unavailable")?;
+        let free = fs4::available_space(volume)?.saturating_sub(256 * 1024 * 1024);
+        Ok(library.into_iter().find(|e| {
+            let Some(hash) = &e.library.audio_id else {
+                return false;
+            };
+            let size = e.size_bytes.unwrap_or(0);
+            size <= free
+                && lytt_sync::storage::fits(plan.limit_mib, used, size)
+                && !excluded.contains(hash)
+                && self.availability(e).can_download()
+        }))
+    }
+    pub fn remove_copies(
+        &self,
+        id: lytt_core::EpisodeId,
+        hash: &str,
+        here: bool,
+        phone: bool,
+        plan: Option<&lytt_sync::StoragePlan>,
+    ) -> Result<()> {
+        let db = self.engine.library_store();
+        let episode = db.episode(id)?.context("Missing track")?;
+        ensure!(episode.library.audio_id.as_deref() == Some(hash));
+        let backed = db.manifest(id)?.is_some();
+        ensure!(!here || episode.library.pinned);
+        ensure!(!here || !phone || backed);
+        // Verify the remaining computer copy too if it is the only fallback.
+        if here || (phone && !backed) {
+            let file = episode.local_path.as_ref().context("Missing file")?;
+            let stamp = library::file_stamp(file)?;
+            // A phone-only removal can retain a verified older desktop file
+            // that predates file stamps. Never delete an unstamped local file.
+            if here {
+                ensure!(episode.library.file_stamp.as_ref() == Some(&stamp));
+            }
+            ensure!(
+                blake3::Hasher::new()
+                    .update_reader(File::open(file)?)?
+                    .finalize()
+                    .to_hex()
+                    .as_str()
+                    == hash
+            );
+            ensure!(
+                library::file_stamp(file)? == stamp,
+                "File changed during verification"
+            );
+            if here && !backed {
+                let path = self.phone_path(&episode).context("Phone offline")?;
+                let original = self.rt.block_on(self.node.open_audio(&path))?;
+                ensure!(original.size() == file.metadata()?.len());
+            }
+        }
+        if phone {
+            ensure!(self.phone_download(&episode));
+            self.rt.block_on(
+                self.node
+                    .remove_peer_download(hash, plan.context("Phone offline")?),
+            )?;
+            self.phone.lock().unwrap().tracks.remove(hash);
+            db.detach_phone(id)?;
+        }
+        if here {
+            self.node.exclude_download(hash, true)?;
+            db.remove_verified_download(&episode)?;
+        }
+        self.engine.library_changed();
+        Ok(())
+    }
     pub fn follow_library(&self) {
         let catalog = self.clone();
         std::thread::spawn(move || {
+            let db = catalog.engine.library_store();
+            if let Ok(rows) = db.unclassified_backups() {
+                let mut changed = false;
+                for body in rows {
+                    if let Ok(entry) = Backup::parse(&body) {
+                        changed |= db
+                            .remember_backup(&entry.info(&entry.id()), &body, None)
+                            .is_ok();
+                    }
+                }
+                if changed {
+                    catalog.engine.library_changed();
+                }
+            }
             let mut last = vec![];
             loop {
                 if let Err(err) = catalog.refresh(&mut last) {
@@ -339,14 +536,29 @@ impl Catalog {
         });
     }
     fn refresh(&self, last: &mut Vec<(std::path::PathBuf, String)>) -> Result<()> {
+        let db = self.engine.library_store();
         if self.node.list_paired_peers().is_empty()
             && last.is_empty()
             && self.phone.lock().unwrap().endpoint.is_none()
         {
             return Ok(());
         }
-        let db = self.engine.library_store();
+        self.node.publish_episodes(
+            db.podcast_cards()?
+                .into_iter()
+                .map(crate::handoff::episode_card)
+                .collect(),
+        );
         let items = db.library()?;
+        self.node.publish_categories(
+            items
+                .iter()
+                .filter_map(|e| {
+                    let kind = e.library.track_override.or(e.library.artist_override)?;
+                    Some((e.library.audio_id.clone()?, kind))
+                })
+                .collect(),
+        );
         let paths = items
             .iter()
             .filter_map(|e| {
@@ -355,7 +567,7 @@ impl Catalog {
                     title: e.title.clone(),
                     artist: e.by().to_owned(),
                     secs: e.duration_secs,
-                    category: if e.is_podcast_like() { 1 } else { 0 },
+                    category: e.source_category(),
                     relative: None,
                 })
             })
@@ -386,6 +598,7 @@ impl Catalog {
                         (
                             path,
                             TrackInfo {
+                                category: t.category,
                                 title: &t.title,
                                 artist: &t.artist,
                                 secs: t.secs,

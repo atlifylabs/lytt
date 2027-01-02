@@ -187,12 +187,18 @@ pub struct LibraryState {
     pub phone_update_ms: u64,
     pub phone_position_ms: u64,
     pub audio_id: Option<String>,
+    pub category: Option<u8>,
+    pub track_override: Option<u8>,
+    pub artist_override: Option<u8>,
     pub stored: bool,
     pub file_stamp: Option<String>,
 }
 impl Episode {
     /// The newer player wins, including a deliberate return to the beginning.
     pub fn resume_ms(&self) -> u64 {
+        if self.audio_category() == 0 {
+            return 0;
+        }
         if self.library.played_ms > self.library.phone_update_ms {
             self.library.position_ms
         } else if self.listened {
@@ -208,12 +214,49 @@ impl Episode {
     }
 
     pub fn in_progress(&self) -> bool {
-        !self.listened && self.playback_pos_secs > 0
+        self.audio_category() != 0 && !self.listened && self.playback_pos_secs > 0
+    }
+
+    /// Same categories as the phone catalog and Heim manifests.
+    pub fn audio_category(&self) -> u8 {
+        if let Some(category) = self.library.track_override.or(self.library.artist_override) {
+            return category;
+        }
+        self.source_category()
+    }
+
+    /// Preserve the imported value when caching a file, publishing its source
+    /// or creating a backup. User rules can be removed or edited later.
+    pub fn source_category(&self) -> u8 {
+        if self.feed_kind == Some(FeedKind::Podcast) {
+            return 1;
+        }
+        if let Some(category) = self.library.category {
+            return category;
+        }
+        for path in self
+            .device_path
+            .as_deref()
+            .into_iter()
+            .chain(self.local_path.as_deref().and_then(|p| p.to_str()))
+        {
+            let path = path.replace('\\', "/").to_lowercase();
+            if path.ends_with(".m4b") || path.split('/').any(|d| d == "audiobooks") {
+                return 2;
+            }
+            if path.split('/').any(|d| d == "podcasts") {
+                return 1;
+            }
+        }
+        0
     }
 
     /// True for podcasts, talk shows, YouTube episodes, and audiobooks
     /// (as opposed to music tracks played on repeat).
     pub fn is_podcast_like(&self) -> bool {
+        if let Some(category) = self.library.category {
+            return category != 0;
+        }
         if let Some(path) = self.device_path.as_deref() {
             if path.contains("/Podcasts/") || path.contains("/Audiobooks/") {
                 return true;
@@ -341,6 +384,9 @@ pub struct Settings {
     pub device_categories: bool,
     /// Keep downloads after transfer. Explicit offline copies always stay.
     pub keep_local_copy: bool,
+    /// Independent of access to previously backed up audio.
+    #[serde(default)]
+    pub backup_all: Option<bool>,
     /// Send to the phone as soon as a download finishes, or as soon as the
     /// phone is plugged in.
     #[serde(default = "legacy_auto_send")]
@@ -369,6 +415,7 @@ impl Default for Settings {
             device_subfolders: true,
             device_categories: true,
             keep_local_copy: true,
+            backup_all: Some(false),
             auto_send: false,
             date_prefix_titles: false,
             skip_shorts: true,

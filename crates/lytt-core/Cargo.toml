@@ -17,7 +17,7 @@ feed-rs = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 lofty = "0.25"
 log.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["functions"] }
 serde.workspace = true
 serde_json = "1"
 ureq = "3"

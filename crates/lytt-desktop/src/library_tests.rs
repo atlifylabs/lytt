@@ -73,6 +73,7 @@ fn backup_is_not_visible_while_awaiting_acknowledgement() -> Result<()> {
     let stamp = file_stamp(row.local_path.as_deref().unwrap())?;
     let digest = blake3::hash(&wav).to_hex();
     let info = TrackInfo {
+        category: 0,
         title: "Test",
         artist: "",
         secs: Some(18),
@@ -162,9 +163,15 @@ fn import_backup_stream_keep_and_reopen_offline() -> Result<()> {
     let track = a.import_track(&root.join("music"), &original)?;
     assert_eq!(a.import_track(&root.join("music"), &original)?, track);
     assert!(!a.episode(track)?.unwrap().library.stored);
+    assert_eq!(a.backup_counts()?, (0, 1, 0));
+    a.set_category(track, false, Some(2))?;
+    assert_eq!(a.episode(track)?.unwrap().audio_category(), 2);
     assert_eq!(rt.block_on(backup(&source, &a, || {}))?.sent, 1);
     assert!(a.episode(track)?.unwrap().library.stored);
     assert_eq!(rt.block_on(backup(&source, &a, || {}))?.sent, 0);
+    assert_eq!(a.backup_counts()?, (1, 1, 1));
+    a.set_category(track, false, None)?;
+    assert_eq!(a.episode(track)?.unwrap().audio_category(), 0);
     drop(a);
     let mobile_dir = root.join("mobile");
     let media_dir = root.join("storage");
@@ -191,13 +198,24 @@ fn import_backup_stream_keep_and_reopen_offline() -> Result<()> {
     assert_eq!(audio.read_at(0, 4)?, b"RIFF");
     assert_eq!(audio.read_at(1_350_000, 20)?, [0; 20]);
     assert!(!saved.exists());
-    app.save(&phone, rt.clone(), key)?;
+    let mut updates = Vec::new();
+    app.save_with_progress(&phone, rt.clone(), key, |done, total| {
+        assert_eq!(total, wav.len() as u64);
+        updates.push(done);
+    })?;
+    assert!(updates.len() > 1 && updates.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!(updates.last().copied(), Some(wav.len() as u64));
     assert_eq!(std::fs::read(saved)?, wav);
     let db = root.join("second.db");
     let b = Store::open(&db)?;
     assert_eq!(rt.block_on(backup(&dest, &b, || {}))?.received, 1);
     let e = b.library()?.pop().unwrap();
     assert!(e.local_path.is_none() && e.library.stored);
+    assert_eq!(
+        e.audio_category(),
+        0,
+        "An override must not change the backup"
+    );
     let raw = b.manifest(e.id)?.unwrap();
     let mut record = lytt_sync::library::Backup::parse(&raw)?;
     let legacy = postcard::to_stdvec(&(
@@ -237,7 +255,12 @@ fn import_backup_stream_keep_and_reopen_offline() -> Result<()> {
         .expect("seek in silent WAV fixture");
     assert_eq!(decoder.next(), Some(0.0));
     drop(decoder);
-    from_home(&dest, rt.clone(), &raw)?.keep(&root.join("offline"), &b, &e)?;
+    let mut percent = 0;
+    from_home(&dest, rt.clone(), &raw)?.keep(&root.join("offline"), &b, &e, |value| {
+        assert!(value >= percent);
+        percent = value;
+    })?;
+    assert_eq!(percent, 100);
     b.set_liked(e.id, true)?;
     b.save_position(e.id, 3500, 7000)?;
     b.save_position(e.id, 0, 6999)?;
@@ -256,7 +279,44 @@ fn import_backup_stream_keep_and_reopen_offline() -> Result<()> {
         category: 0,
         relative: None,
     };
-    app.update(&phone, &rt, vec![upload], true)?;
+    let unselected = media_dir.join("Music/Other.wav");
+    std::fs::write(&unselected, [8; 16])?;
+    let other = lytt_sync::library::Local {
+        title: "Unselected".into(),
+        path: unselected,
+        ..upload.clone()
+    };
+    let refresh = || -> Result<serde_json::Value> {
+        Ok(serde_json::from_str(&app.update(
+            &phone,
+            &rt,
+            vec![upload.clone(), other.clone()],
+            true,
+        )?)?)
+    };
+    let catalog = refresh()?;
+    assert_eq!(catalog["sources"].as_array().unwrap().len(), 2);
+    rt.block_on(backup(&dest, &b, || {}))?;
+    assert!(
+        b.library()?
+            .iter()
+            .all(|e| e.title != "Recording" && e.title != "Unselected")
+    );
+    let id = blake3::hash(&copy).to_hex().to_string();
+    assert!(app.backup_track(&phone, &rt, "missing").is_err());
+    assert_eq!(catalog["home"], true);
+    app.backup_track(&phone, &rt, &id)?;
+    app.backup_track(&phone, &rt, &id)?;
+    let catalog = refresh()?;
+    assert!(
+        catalog["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["backed_up"] == (t["id"] == id))
+    );
+    rt.block_on(backup(&dest, &b, || {}))?;
+    assert!(b.library()?.iter().all(|e| e.title != "Unselected"));
     rt.block_on(backup(&dest, &b, || {}))?;
     let row = b
         .library()?
@@ -264,6 +324,24 @@ fn import_backup_stream_keep_and_reopen_offline() -> Result<()> {
         .find(|e| e.title == "Recording")
         .unwrap();
     assert!(row.local_path.is_none() && row.library.stored);
+    let bookmark = format!("audio/{id}");
+    assert!(b.playback_paths()?.contains(&bookmark));
+    assert!(b.apply_checkpoints(&std::collections::HashMap::from([(
+        bookmark,
+        lytt_core::PlaybackCheckpoint {
+            position_ms: 5067,
+            modified_at: 5001,
+            last_played_at: 5001,
+            listened: false,
+        }
+    )]))?);
+    let music = b.episode(row.id)?.unwrap();
+    assert_eq!(music.library.phone_position_ms, 5067);
+    assert_eq!(
+        music.resume_ms(),
+        0,
+        "a music checkpoint must not resume a fresh play"
+    );
     let mut recording = from_home(&dest, rt.clone(), &b.manifest(row.id)?.unwrap())?;
     recording.input.seek(SeekFrom::End(-1))?;
     let mut value = [0];
@@ -279,14 +357,41 @@ fn import_backup_stream_keep_and_reopen_offline() -> Result<()> {
         .find(|t| t.title == "Quiet")
         .unwrap();
     assert!(e.library.pinned && e.library.liked);
-    assert_eq!(e.resume_ms(), 3500);
+    assert_eq!(e.library.position_ms, 3500);
+    assert_eq!(e.resume_ms(), 0);
     let local = e.local_path.as_ref().unwrap();
     assert_eq!(std::fs::read(local)?, wav);
     let mut offline = Decoder::try_from(std::fs::File::open(local)?)?;
     offline
-        .try_seek(Duration::from_millis(e.resume_ms()))
+        .try_seek(Duration::from_millis(e.library.position_ms))
         .expect("seek in silent WAV fixture");
     assert_eq!(offline.next(), Some(0.0));
     assert_eq!(std::fs::read(original)?, wav);
+    Ok(())
+}
+
+#[test]
+fn deletion_only_removes_the_confirmed_library_copy() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("original.wav");
+    let library = tmp.path().join("library");
+    std::fs::write(&source, silence())?;
+    let store = Store::open(&tmp.path().join("lytt.db"))?;
+    let id = store.import_track(&library, &source)?;
+    let shown = store.episode(id)?.unwrap();
+    let copy = shown.local_path.as_ref().unwrap();
+    let stamp = lytt_core::library::file_stamp(copy)?;
+    assert!(store.delete_single_download(&shown, &stamp, &[]).is_err());
+    let roots = &[library];
+    assert!(
+        store
+            .delete_single_download(&shown, "stale", roots)
+            .is_err()
+    );
+    assert!(copy.exists());
+    store.delete_single_download(&shown, &stamp, roots)?;
+    assert!(!copy.exists());
+    assert_eq!(std::fs::read(source)?, silence());
+    assert!(store.episode(id)?.is_none());
     Ok(())
 }

@@ -119,15 +119,24 @@ pub enum WireRequest {
         device_name: String,
     },
     /// Liveness check and storage space query.
-    Ping { device_name: String },
+    Ping {
+        device_name: String,
+    },
     /// List all audio/playlist files under Music, Podcasts, and Audiobooks plus playback state JSON.
     ListFiles,
     /// Write a file (audio MP3, `.m3u8` playlist, or metadata JSON) under internal storage.
-    PutFile { rel_path: String, bytes: Vec<u8> },
+    PutFile {
+        rel_path: String,
+        bytes: Vec<u8>,
+    },
     /// Remove a file under internal storage.
-    DeleteFile { rel_path: String },
+    DeleteFile {
+        rel_path: String,
+    },
     /// Read a file from internal storage (for streaming/fetching tracks back to desktop).
-    GetFile { rel_path: String },
+    GetFile {
+        rel_path: String,
+    },
     /// One aligned window of an immutable audio file. Append-only wire ABI.
     AudioPart {
         rel_path: String,
@@ -139,6 +148,46 @@ pub enum WireRequest {
         offset: u32,
         revision: Option<[u8; 32]>,
     },
+    /// Only a paired player may read the current position or claim the
+    /// exact track the listener chose. This never starts remote playback.
+    Playback {
+        claim: Option<String>,
+    },
+    Storage {
+        update: Option<StoragePlan>,
+    },
+    RemoveDownload {
+        id: String,
+        revision: u64,
+    },
+    // Append-only extensions. Older peers still understand Playback.
+    Listening {
+        known: u64,
+    },
+    PlayerControl(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoragePlan {
+    pub device: String,
+    pub revision: u64,
+    pub automatic: bool,
+    pub limit_mib: u32,
+    pub backup_all: bool,
+    pub manageable: bool,
+    /// Local approval context. Empty when there is no active pairing or
+    /// when sharing a plan with another player.
+    #[serde(default)]
+    pub pairing: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Playing {
+    pub id: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub playing: bool,
+    pub offered: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +245,9 @@ pub enum WireResponse {
     },
     /// Page zero already matches the requester's last complete snapshot.
     CatalogUnchanged,
+    Playback(Option<Playing>),
+    Storage(StoragePlan),
+    Listening(String),
 }
 
 pub fn encode(msg: &SyncMessage) -> Result<Vec<u8>, ProtoError> {

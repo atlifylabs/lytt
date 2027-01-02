@@ -11,7 +11,7 @@ use serde::Serialize;
 use std::{
     collections::HashSet,
     fs::File,
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -19,8 +19,12 @@ use tokio::runtime::Runtime;
 
 pub trait Input: Read + Seek + Send {}
 impl<T: Read + Seek + Send> Input for T {}
-pub struct Reader(Box<dyn Input>);
+pub struct Reader(Box<dyn Input>, &'static str);
 impl Reader {
+    pub fn source(&self) -> &'static str {
+        self.1
+    }
+
     pub fn read_at(&mut self, pos: u64, count: usize) -> Result<Vec<u8>> {
         ensure!(count <= 512 * 1024);
         self.0.seek(SeekFrom::Start(pos))?;
@@ -99,45 +103,67 @@ impl Library {
         }
         Ok(())
     }
-    fn backup(&self, rt: &Runtime, db: &Connection, local: &[(PathBuf, Listing)]) -> Result<()> {
-        self.exchange(rt, db)?;
-        let mut needed = vec![];
-        for (path, t) in local {
-            let stored: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM tracks WHERE id=? AND manifest IS NOT NULL)",
-                [&t.id],
+    /// A catalog refresh can fetch and acknowledge manifests, but never
+    /// uploads audio. Only the approved backup worker can send a file.
+    pub fn backup_track(&self, node: &LyttSyncNode, rt: &Runtime, id: &str) -> Result<()> {
+        let db = self.db()?;
+        self.exchange(rt, &db)?;
+        let confirmed = || -> Result<bool> {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tracks WHERE id=? AND confirmed=1)",
+                [id],
                 |r| r.get(0),
-            )?;
-            if !stored {
-                needed.push((path, t));
-            }
-            if needed.len() == 8 {
-                break;
-            }
-        }
-        if needed.is_empty() {
+            )?)
+        };
+        if confirmed()? {
             return Ok(());
         }
+        let public = node.inner.library.read().unwrap().backup_source(id);
+        let (t, mut file, version) = match public {
+            Ok(indexed) => indexed,
+            Err(_) => {
+                // Private downloads are addressable only by a validated
+                // catalog digest, never by an arbitrary path supplied by a peer.
+                let track = self.lookup(id)?;
+                let path = self.saved(&track);
+                ensure!(path.symlink_metadata()?.is_file(), "No offline copy");
+                let file = File::open(path)?;
+                let version = crate::audio::revision(&file)?;
+                (track, file, version)
+            }
+        };
+        // A file may be replaced between indexing and the backup pass.
+        ensure!(crate::audio::revision(&file)? == version, "changed audio");
+        ensure!(
+            blake3::Hasher::new()
+                .update_reader(&mut file)?
+                .finalize()
+                .to_hex()
+                .as_str()
+                == id,
+            "changed audio"
+        );
+        file.rewind()?;
         let files = rt.block_on(self.home.files())?;
-        for (path, t) in needed {
-            let file = rt.block_on(files.upload(File::open(path)?, t.size))?;
-            let b = Backup {
-                category: t.category,
-                title: t.title.clone(),
-                artist: t.artist.clone(),
-                ext: t.ext.clone(),
-                secs: t.secs,
-                file,
-            };
-            ensure!(b.id() == t.id, "changed audio");
-            db.execute(
-                "INSERT INTO tracks(id,track,manifest) VALUES(?,?,?)
-                ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest WHERE confirmed=0",
-                params![t.id, serde_json::to_string(t)?, b.encode()?],
-            )?;
-        }
+        let uploaded = rt.block_on(files.upload(file, t.size));
         rt.block_on(files.close());
-        self.exchange(rt, db)
+        let b = Backup {
+            category: t.category,
+            title: t.title.clone(),
+            artist: t.artist.clone(),
+            ext: t.ext.clone(),
+            secs: t.secs,
+            file: uploaded?,
+        };
+        ensure!(b.id() == id, "changed audio");
+        db.execute(
+            "INSERT INTO tracks(id,track,manifest) VALUES(?,?,?)
+            ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest WHERE confirmed=0",
+            params![t.id, serde_json::to_string(&t)?, b.encode()?],
+        )?;
+        self.exchange(rt, &db)?;
+        ensure!(confirmed()?, "backup awaiting confirmation");
+        Ok(())
     }
 
     /// Cache the last complete remote catalog. A partial exchange never
@@ -204,7 +230,9 @@ impl Library {
                 t.relative = None;
                 tx.execute(
                     "INSERT INTO tracks(id,track,peer) VALUES(?,?,?)
-                    ON CONFLICT(id) DO UPDATE SET peer=excluded.peer",
+                    ON CONFLICT(id) DO UPDATE SET peer=excluded.peer,track=CASE
+                      WHEN json_extract(tracks.track, '$.ext')=json_extract(excluded.track, '$.ext')
+                      THEN excluded.track ELSE tracks.track END",
                     params![t.id, serde_json::to_string(&t)?, id],
                 )?;
             }
@@ -214,7 +242,7 @@ impl Library {
         let enabled = self.home.enabled();
         let mut error = false;
         if enabled && sync {
-            error = self.backup(rt, &db, &local).is_err();
+            error = self.exchange(rt, &db).is_err();
             let checked = if error {
                 0
             } else {
@@ -222,19 +250,18 @@ impl Library {
             };
             db.execute("INSERT OR REPLACE INTO prefs VALUES('home',?)", [checked])?;
         }
-        let stamp: u64 = db
-            .query_row("SELECT val FROM prefs WHERE key='home'", [], |r| r.get(0))
-            .optional()?
-            .unwrap_or(0);
-        let online =
-            enabled && stamp != 0 && atlify_identity::now_epoch_ms().abs_diff(stamp) < 120_000;
+        let online = self.recent_home(&db)?;
         let mut cards = vec![];
+        let mut confirmed = HashSet::new();
         let mut q = db.prepare("SELECT track,peer,confirmed FROM tracks ORDER BY rowid DESC")?;
         let mut rows = q.query([])?;
         while let Some(row) = rows.next()? {
             let t: Listing = serde_json::from_str(&row.get::<_, String>(0)?)?;
             valid(&t)?;
             if public.contains(&t.id) {
+                if row.get::<_, bool>(2)? {
+                    confirmed.insert(t.id);
+                }
                 continue;
             }
             let path = self.saved(&t);
@@ -252,7 +279,29 @@ impl Library {
                 backed_up: stored,
             });
         }
-        Ok(serde_json::json!({"tracks":cards,"home":online,"error":error}).to_string())
+        let sources: Vec<_> = local
+            .iter()
+            .filter(|(_, t)| t.relative.is_some())
+            .map(|(path, t)| {
+                serde_json::json!({
+                    "path": path, "id": t.id, "size": t.size, "backed_up": confirmed.contains(&t.id)
+                })
+            })
+            .collect();
+        Ok(
+            serde_json::json!({"tracks":cards,"home":online,"error":error,"sources":sources,"excluded":node.excluded_downloads()?})
+                .to_string(),
+        )
+    }
+
+    fn recent_home(&self, db: &rusqlite::Connection) -> Result<bool> {
+        let stamp: u64 = db
+            .query_row("SELECT val FROM prefs WHERE key='home'", [], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        Ok(self.home.enabled()
+            && stamp != 0
+            && atlify_identity::now_epoch_ms().abs_diff(stamp) < 120_000)
     }
 
     pub fn open(&self, node: &LyttSyncNode, rt: Arc<Runtime>, id: &str) -> Result<Reader> {
@@ -260,7 +309,7 @@ impl Library {
         if let Ok(file) = File::open(self.saved(&t))
             && file.metadata()?.len() == t.size
         {
-            return Ok(Reader(Box::new(file)));
+            return Ok(Reader(Box::new(file), "local"));
         }
         let db = self.db()?;
         let (peer, data): (Option<String>, Option<Vec<u8>>) = db.query_row(
@@ -270,40 +319,90 @@ impl Library {
         )?;
         if peer.is_some()
             && peer == node.status().active_peer_id
-            && let Ok(mut audio) = rt.block_on(node.open_audio(&format!("Shared/{}", name(&t))))
+            && let Ok(mut audio) = rt.block_on(node.try_peer_audio(
+                &format!("Shared/{}", name(&t)),
+                data.is_some() && self.recent_home(&db)?,
+            ))
             && audio.size() == t.size
         {
-            return Ok(Reader(Box::new(RangeReader::new(t.size, move |i| {
-                rt.block_on(audio.part(i)).map_err(io::Error::other)
-            })?)));
+            return Ok(Reader(
+                Box::new(
+                    RangeReader::new(t.size, move |i| {
+                        rt.block_on(audio.part(i)).map_err(io::Error::other)
+                    })?
+                    .with_cache_parts(8),
+                ),
+                "peer",
+            ));
         }
         let backup = Backup::parse(&data.context("reconnect the computer")?)?;
         ensure!(backup.id() == t.id && backup.file.bytes == t.size);
         let sources = rt.block_on(self.home.files())?;
-        Ok(Reader(Box::new(RangeReader::new(t.size, move |i| {
-            rt.block_on(sources.part(&backup.file, i))
-                .map_err(io::Error::other)
-        })?)))
+        Ok(Reader(
+            Box::new(
+                RangeReader::new(t.size, move |i| {
+                    rt.block_on(sources.part(&backup.file, i))
+                        .map_err(io::Error::other)
+                })?
+                .with_cache_parts(8),
+            ),
+            "heim",
+        ))
     }
 
     pub fn save(&self, node: &LyttSyncNode, rt: Arc<Runtime>, id: &str) -> Result<()> {
+        self.save_with_progress(node, rt, id, |_, _| {})
+    }
+    pub fn save_with_progress(
+        &self,
+        node: &LyttSyncNode,
+        rt: Arc<Runtime>,
+        id: &str,
+        mut report: impl FnMut(u64, u64),
+    ) -> Result<()> {
         let t = self.lookup(id)?;
         let dest = self.saved(&t);
         let dir = dest.parent().context("offline directory")?;
         std::fs::create_dir_all(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         let mut input = self.open(node, rt, id)?;
-        ensure!(io::copy(&mut input.0, &mut tmp)? == t.size);
-        let digest = blake3::Hasher::new()
-            .update_reader(tmp.reopen()?)?
-            .finalize();
-        ensure!(digest.to_hex().as_str() == t.id, "download changed");
+        let mut bytes = vec![0; 128 * 1024];
+        let mut hash = blake3::Hasher::new();
+        let mut done = 0;
+        let mut last = 0;
+        while done < t.size {
+            let n = input.0.read(&mut bytes)?;
+            ensure!(n > 0 && done + n as u64 <= t.size, "incomplete download");
+            tmp.write_all(&bytes[..n])?;
+            hash.update(&bytes[..n]);
+            done += n as u64;
+            let step = 20 * done / t.size;
+            if step != last {
+                report(done, t.size);
+                last = step;
+            }
+        }
+        ensure!(
+            hash.finalize().to_hex().as_str() == t.id,
+            "download changed"
+        );
         tmp.as_file().sync_all()?;
         tmp.persist_noclobber(dest)?;
+        node.exclude_download(id, false)?;
         Ok(())
     }
     pub fn remove(&self, node: &LyttSyncNode, rt: &Runtime, id: &str) -> Result<()> {
+        self.remove_checked(node, id, |key| rt.block_on(node.open_audio(key)), || Ok(()))
+    }
+    pub(super) fn remove_checked(
+        &self,
+        node: &LyttSyncNode,
+        id: &str,
+        open: impl FnOnce(&str) -> Result<crate::audio::PeerAudio>,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let t = self.lookup(id)?;
+        ensure!(self.saved(&t).is_file());
         let (peer, backed_up): (Option<String>, bool) =
             self.db()?
                 .query_row("SELECT peer,confirmed FROM tracks WHERE id=?", [id], |r| {
@@ -315,9 +414,11 @@ impl Library {
                 peer.is_some() && peer == node.status().active_peer_id,
                 "computer offline"
             );
-            let source = rt.block_on(node.open_audio(&format!("Shared/{}", name(&t))))?;
+            let source = open(&format!("Shared/{}", name(&t)))?;
             ensure!(source.size() == t.size, "no other known copy");
         }
+        authorize()?;
+        node.exclude_download(id, true)?;
         std::fs::remove_file(self.saved(&t))?;
         Ok(())
     }

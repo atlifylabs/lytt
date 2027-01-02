@@ -104,6 +104,11 @@ pub struct FfiStorageStats {
 }
 
 #[export]
+pub trait FfiDownloadProgress: Send + Sync {
+    fn transferred(&self, done: i64, total: i64);
+}
+
+#[export]
 pub trait FfiPhoneCallback: Send + Sync {
     fn on_files_changed(&self, rel_path: String);
     fn on_connection_changed(&self, connected_peers: i32);
@@ -144,6 +149,92 @@ pub struct LyttNode {
 
 #[export]
 impl LyttNode {
+    pub fn publish_stream(&self, json: String) {
+        self.node.publish_stream(serde_json::from_str(&json).ok());
+    }
+
+    pub fn publish_playback(
+        &self,
+        id: String,
+        position: i64,
+        duration: i64,
+        playing: bool,
+    ) -> bool {
+        self.node
+            .publish_playback((!id.is_empty()).then_some(lytt_sync::Playing {
+                id,
+                position_ms: position.max(0) as u64,
+                duration_ms: duration.max(position).max(0) as u64,
+                playing,
+                offered: false,
+            }))
+    }
+    pub fn listening(&self, seen: i64, connected: bool) -> Result<String, LyttFfiError> {
+        let view = if connected {
+            self.rt
+                .block_on(self.node.listening(seen as u64))
+                .map_err(ffi_err)?
+        } else {
+            self.node.local_listening(seen as u64)
+        };
+        serde_json::to_string(&view).map_err(ffi_err)
+    }
+    pub fn change_lineup(&self, queue: String) -> Result<(), LyttFfiError> {
+        self.node
+            .edit_lineup(serde_json::from_str(&queue).map_err(ffi_err)?)
+            .map_err(ffi_err)
+    }
+    pub fn set_like(&self, id: String, liked: bool) -> Result<(), LyttFfiError> {
+        self.node.like(&id, liked).map_err(ffi_err)
+    }
+    pub fn control_player(&self, peer: String, command: String) -> Result<String, LyttFfiError> {
+        let action = serde_json::from_str(&command).map_err(ffi_err)?;
+        let answer = self
+            .rt
+            .block_on(self.node.command(&peer, action))
+            .map_err(ffi_err)?;
+        serde_json::to_string(&answer).map_err(ffi_err)
+    }
+    pub fn next_control(&self) -> String {
+        self.node
+            .next_control()
+            .and_then(|v| serde_json::to_string(&v).ok())
+            .unwrap_or_default()
+    }
+    pub fn finish_control(&self, serial: i64, ok: bool) {
+        self.node.complete_control(serial as u64, ok);
+    }
+    pub fn peer_playback(&self, claim: String) -> Result<String, LyttFfiError> {
+        let remote = self
+            .rt
+            .block_on(
+                self.node
+                    .peer_playback((!claim.is_empty()).then_some(claim.as_str())),
+            )
+            .map_err(ffi_err)?;
+        serde_json::to_string(&remote).map_err(ffi_err)
+    }
+    /// Each update carries the device and revision returned by the last read.
+    pub fn storage_plan(
+        &self,
+        peer: bool,
+        initial_backup: bool,
+        change: String,
+    ) -> Result<String, LyttFfiError> {
+        let update = if change.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_str::<lytt_sync::StoragePlan>(&change).map_err(ffi_err)?)
+        };
+        let plan = if peer {
+            self.rt.block_on(self.node.peer_storage(update))
+        } else if let Some(next) = update {
+            self.node.set_storage(&next)
+        } else {
+            self.node.storage_plan(initial_backup)
+        };
+        serde_json::to_string(&plan.map_err(ffi_err)?).map_err(ffi_err)
+    }
     pub fn enable_audio(&self, enabled: bool) -> Result<(), LyttFfiError> {
         self.audio.home.set_enabled(enabled).map_err(ffi_err)
     }
@@ -157,9 +248,23 @@ impl LyttNode {
             )
             .map_err(ffi_err)
     }
-    pub fn download_audio(&self, id: String) -> Result<(), LyttFfiError> {
+    pub fn backup_audio(&self, id: String) -> Result<(), LyttFfiError> {
         self.audio
-            .save(&self.node, self.rt.clone(), &id)
+            .backup_track(&self.node, &self.rt, &id)
+            .map_err(ffi_err)
+    }
+    pub fn audio_part_bytes(&self) -> i64 {
+        atlify_heim::files::PART_BYTES as i64
+    }
+    pub fn download_audio(
+        &self,
+        id: String,
+        progress: Arc<dyn FfiDownloadProgress>,
+    ) -> Result<(), LyttFfiError> {
+        self.audio
+            .save_with_progress(&self.node, self.rt.clone(), &id, |done, total| {
+                progress.transferred(done as i64, total as i64);
+            })
             .map_err(ffi_err)
     }
     pub fn remove_download(&self, id: String) -> Result<(), LyttFfiError> {
@@ -179,6 +284,16 @@ impl LyttNode {
             .insert(key, Arc::new(Mutex::new(reader)));
         Ok(key)
     }
+    pub fn track_source(&self, key: i64) -> String {
+        self.streams
+            .lock()
+            .unwrap()
+            .get(&key)
+            .cloned()
+            .map(|reader| reader.lock().unwrap().source().to_string())
+            .unwrap_or_default()
+    }
+
     pub fn read_track(&self, key: i64, position: i64, count: i32) -> Result<Vec<u8>, LyttFfiError> {
         let reader = self
             .streams

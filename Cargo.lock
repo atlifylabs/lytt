@@ -673,7 +673,7 @@ dependencies = [
 [[package]]
 name = "atlify-gpui"
 version = "0.1.0"
-source = "git+https://github.com/atlifylabs/sdk?rev=017d3e95c59571501901cb88eeab1e2485a1b359#017d3e95c59571501901cb88eeab1e2485a1b359"
+source = "git+https://github.com/atlifylabs/sdk?rev=7e6f6d6b893a82b5936174f5b9ffa7c5ff315677#7e6f6d6b893a82b5936174f5b9ffa7c5ff315677"
 dependencies = [
  "anyhow",
  "atlify-heim",
@@ -686,10 +686,10 @@ dependencies = [
 [[package]]
 name = "atlify-heim"
 version = "0.1.0"
-source = "git+https://github.com/atlifylabs/sdk?rev=017d3e95c59571501901cb88eeab1e2485a1b359#017d3e95c59571501901cb88eeab1e2485a1b359"
+source = "git+https://github.com/atlifylabs/sdk?rev=7e6f6d6b893a82b5936174f5b9ffa7c5ff315677#7e6f6d6b893a82b5936174f5b9ffa7c5ff315677"
 dependencies = [
  "anyhow",
- "atlify-identity 0.1.0 (git+https://github.com/atlifylabs/sdk?rev=017d3e95c59571501901cb88eeab1e2485a1b359)",
+ "atlify-identity 0.1.0 (git+https://github.com/atlifylabs/sdk?rev=7e6f6d6b893a82b5936174f5b9ffa7c5ff315677)",
  "base64 0.22.1",
  "blake3",
  "clap",
@@ -728,7 +728,7 @@ dependencies = [
 [[package]]
 name = "atlify-identity"
 version = "0.1.0"
-source = "git+https://github.com/atlifylabs/sdk?rev=017d3e95c59571501901cb88eeab1e2485a1b359#017d3e95c59571501901cb88eeab1e2485a1b359"
+source = "git+https://github.com/atlifylabs/sdk?rev=7e6f6d6b893a82b5936174f5b9ffa7c5ff315677#7e6f6d6b893a82b5936174f5b9ffa7c5ff315677"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -5456,6 +5456,7 @@ dependencies = [
  "blake3",
  "chrono",
  "embed-resource",
+ "fs4",
  "gpui-kit",
  "image",
  "log",

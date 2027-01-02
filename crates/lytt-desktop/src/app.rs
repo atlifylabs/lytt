@@ -26,89 +26,30 @@ use gpui_kit::component::{
     slider::{SliderEvent, SliderState},
 };
 
-actions!(
-    lytt,
-    [AddLink, RefreshAll, ShowLatest, ShowPhone, ShowSettings,]
-);
-
-pub fn bind_keys(cx: &mut App) {
-    #[cfg(target_os = "macos")]
-    let bindings = [
-        KeyBinding::new("cmd-n", AddLink, Some("Lytt")),
-        KeyBinding::new("cmd-r", RefreshAll, Some("Lytt")),
-        KeyBinding::new("f5", RefreshAll, Some("Lytt")),
-        KeyBinding::new("cmd-1", ShowLatest, Some("Lytt")),
-        KeyBinding::new("cmd-2", ShowPhone, Some("Lytt")),
-        KeyBinding::new("cmd-,", ShowSettings, Some("Lytt")),
-    ];
-    #[cfg(not(target_os = "macos"))]
-    let bindings = [
-        KeyBinding::new("ctrl-n", AddLink, Some("Lytt")),
-        KeyBinding::new("ctrl-r", RefreshAll, Some("Lytt")),
-        KeyBinding::new("f5", RefreshAll, Some("Lytt")),
-        KeyBinding::new("ctrl-1", ShowLatest, Some("Lytt")),
-        KeyBinding::new("ctrl-2", ShowPhone, Some("Lytt")),
-        KeyBinding::new("ctrl-,", ShowSettings, Some("Lytt")),
-    ];
-    cx.bind_keys(bindings);
-}
-
-pub const ROW_HEIGHT: f32 = 68.0;
+pub const ROW_HEIGHT: f32 = 56.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
-    Library,
-    Queue,
+    Music,
+    Artists,
+    Artist(EpisodeId),
+    Podcasts,
+    Audiobooks,
+    Playlists,
     Latest,
-    /// Everything on the phone or on its way there.
-    Phone,
+    Transfers,
     Playlist(PlaylistId),
     Feed(FeedId),
     Settings,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MediaKindFilter {
-    All,
-    Podcasts,
-    Music,
-}
-
-impl MediaKindFilter {
-    pub fn matches(self, episode: &Episode) -> bool {
+impl Selection {
+    pub fn category(self) -> Option<u8> {
         match self {
-            MediaKindFilter::All => true,
-            MediaKindFilter::Podcasts => episode.is_podcast_like(),
-            MediaKindFilter::Music => !episode.is_podcast_like(),
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            MediaKindFilter::All => "All",
-            MediaKindFilter::Podcasts => "Podcasts",
-            MediaKindFilter::Music => "Music",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlaybackFilter {
-    Any,
-    Listened,
-    InProgress,
-    Unlistened,
-}
-
-impl PlaybackFilter {
-    pub fn matches(self, episode: &Episode) -> bool {
-        match self {
-            PlaybackFilter::Any => true,
-            PlaybackFilter::Listened => episode.on_device() && episode.listened,
-            PlaybackFilter::InProgress => episode.on_device() && episode.in_progress(),
-            PlaybackFilter::Unlistened => {
-                episode.on_device() && !episode.listened && !episode.in_progress()
-            }
+            Self::Music => Some(0),
+            Self::Podcasts => Some(1),
+            Self::Audiobooks => Some(2),
+            _ => None,
         }
     }
 }
@@ -121,14 +62,20 @@ pub struct ProgressInfo {
 }
 
 pub struct Lytt {
+    pub(crate) advanced_connection: bool,
+    pub(crate) settings_page: crate::settings::Page,
+    pub(crate) sources_open: bool,
+    pub(crate) storage: crate::storage::StorageView,
+    pub(crate) panel: crate::queue::QueuePanel,
+    pub(crate) finder: Option<crate::search::Finder>,
     pub(crate) player: Player,
     pub(crate) filter: Filter,
-    pub(crate) query: String,
     pub(crate) search: Entity<InputState>,
     pub(crate) seek: Entity<SliderState>,
     pub(crate) volume: Entity<SliderState>,
     pub(crate) imports: bool,
-    pub(crate) downloading: std::collections::HashSet<EpisodeId>,
+    pub(crate) downloading:
+        std::collections::HashMap<EpisodeId, std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     pub(crate) audio_panel: Entity<atlify_gpui::home::HomePanel>,
     dragging: bool,
     _player_tick: Task<()>,
@@ -137,8 +84,6 @@ pub struct Lytt {
     pub(crate) feeds: Vec<Feed>,
     pub(crate) playlists: Vec<Playlist>,
     pub(crate) selection: Selection,
-    pub(crate) phone_kind: MediaKindFilter,
-    pub(crate) phone_status: PlaybackFilter,
     pub(crate) episodes: Vec<Episode>,
     pub(crate) row_sizes: Rc<Vec<Size<Pixels>>>,
     pub(crate) list_scroll: VirtualListScrollHandle,
@@ -150,6 +95,7 @@ pub struct Lytt {
     pub(crate) settings: Settings,
     /// Downloaded episodes that are not on the phone yet.
     pub(crate) download_counts: (usize, usize),
+    pub(crate) handoff: crate::handoff::Handoff,
     pub(crate) sync_node: LyttSyncNode,
     pub(crate) sync_rt: Arc<tokio::runtime::Runtime>,
     pub(crate) data_dir: PathBuf,
@@ -161,10 +107,32 @@ pub struct Lytt {
     pub(crate) pairing_expires_at_ms: u64,
     pub(crate) copied_key: Option<&'static str>,
     add: Entity<AddDialog>,
-    focus: FocusHandle,
+    pub(crate) focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
     _events: Task<()>,
     _sync_tick: Task<()>,
+}
+
+fn apply_home_positions(engine: &Engine, home: &atlify_heim::Home) -> anyhow::Result<()> {
+    if !home.enabled() {
+        return Ok(());
+    }
+    let edits = lytt_sync::heim::cached_positions(home, engine.playback_paths()?)?;
+    let states = edits
+        .into_iter()
+        .map(|(path, p)| {
+            (
+                path,
+                lytt_core::PlaybackCheckpoint {
+                    position_ms: p.position_ms,
+                    listened: p.listened,
+                    last_played_at: p.last_played_at,
+                    modified_at: p.modified_at,
+                },
+            )
+        })
+        .collect();
+    engine.import_checkpoints(&states)
 }
 
 impl Lytt {
@@ -187,15 +155,28 @@ impl Lytt {
         );
         catalog.follow_library();
         let player = Player::new(catalog.clone());
+        let progress = atlify_heim::Home::new(&data_dir, atlify_heim::App::Lytt);
+        let audio_engine = engine.clone();
         let audio_panel = cx.new(|cx| {
             atlify_gpui::home::HomePanel::new(
                 catalog.home.clone(),
-                "Back up all downloaded and imported tracks to Heim. Other approved devices can play them or keep a copy. Uses home storage.",
-                move || catalog.sync(),
+                "Allow this computer to stream audio and back up downloads to Heim.",
+                move || {
+                    let report = catalog.sync()?;
+                    // A progress failure must leave audio available.
+                    if report.received > 0
+                        && apply_home_positions(&audio_engine, &progress).is_err()
+                    {
+                        log::warn!("New bookmarks will be retried on the next progress sync");
+                    }
+                    Ok(report)
+                },
                 cx,
             )
         });
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search your library"));
+        let search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search tracks, artists, shows and playlists…")
+        });
         let seek = cx.new(|_| SliderState::new().max(10000.).step(1.));
         let volume = cx.new(|_| {
             SliderState::new()
@@ -203,12 +184,24 @@ impl Lytt {
                 .step(1.)
                 .default_value(player.volume * 100.)
         });
+        let weak = cx.entity().downgrade();
+        let player_window = window.window_handle().window_id();
         let subscriptions = vec![
+            cx.intercept_keystrokes(move |ev: &KeystrokeEvent, window, cx| {
+                if window.window_handle().window_id() == player_window
+                    && !window.has_active_dialog(cx)
+                    && weak
+                        .update(cx, |this, cx| this.keyboard(&ev.keystroke, window, cx))
+                        .unwrap_or(false)
+                {
+                    cx.stop_propagation();
+                }
+            }),
             cx.subscribe(&search, |this: &mut Self, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.query = input.read(cx).value().trim().to_lowercase();
-                    this.list_scroll = VirtualListScrollHandle::new();
-                    this.reload_episodes();
+                if matches!(event, InputEvent::Change)
+                    && let Some(finder) = &mut this.finder
+                {
+                    finder.filter(input.read(cx).value().as_ref());
                     cx.notify();
                 }
             }),
@@ -239,7 +232,7 @@ impl Lytt {
             cx.observe(&updater, |_, _, cx| cx.notify()),
             // A one-off download was queued: show where it went.
             cx.subscribe(&add, |this: &mut Self, _, _: &DownloadQueued, cx| {
-                this.select(Selection::Library, cx);
+                this.select(Selection::Music, cx);
             }),
             cx.observe_window_appearance(window, |this, window, cx| {
                 theme::apply(cx, this.settings.theme, Some(window));
@@ -272,6 +265,8 @@ impl Lytt {
                     this.sync_status = next_status;
                     this.paired_peers = next_peers;
 
+                    this.poll_storage(window, cx);
+
                     if this.pairing_ticket.is_some() {
                         let expired = atlify_identity::now_epoch_ms() >= this.pairing_expires_at_ms;
                         let paired_now = this.paired_peers.len() > prev_peers
@@ -283,7 +278,7 @@ impl Lytt {
                             if this.paired_peers.len() > prev_peers {
                                 window.push_notification(
                                     Notification::new()
-                                        .message("Phone paired over Iroh P2P")
+                                        .message("Phone connected")
                                         .with_type(NotificationType::Success),
                                     cx,
                                 );
@@ -294,7 +289,7 @@ impl Lytt {
                         cx.notify();
                         return;
                     }
-                    if changed {
+                    if changed || !this.downloading.is_empty() {
                         cx.notify();
                     }
                 });
@@ -312,7 +307,9 @@ impl Lytt {
                 if this
                     .update_in(cx, |this, window, cx| {
                         let id = this.player.id();
+                        this.update_players(window, cx);
                         if this.player.tick()
+                            || this.player.remote.is_some()
                             || (id.is_none() && this.seek.read(cx).value().start() > 0.)
                         {
                             if !this.dragging {
@@ -343,24 +340,32 @@ impl Lytt {
         let home = atlify_heim::Home::new(&data_dir, atlify_heim::App::Lytt);
         let checkpoints = engine.clone();
         let runtime = sync_rt.clone();
-        let home_panel=cx.new(|cx|atlify_gpui::home::HomePanel::new(home.clone(),
-          "Follow listening progress from your phone for tracks with the same media path. This permission covers progress only.",
-          move ||{
-              let paths=checkpoints.playback_paths()?.into_iter().map(|p|(p,Default::default())).collect();
-              let (report,edits)=runtime.block_on(lytt_sync::heim::sync(&home,&paths,false))?;
-              let states=edits.into_iter().map(|(path,p)|(path,lytt_core::PlaybackCheckpoint{position_ms:p.position_ms,listened:p.listened,last_played_at:p.last_played_at,modified_at:p.modified_at})).collect();
-              checkpoints.import_checkpoints(&states)?;
-              Ok(report)
-          },cx));
+        let home_panel = cx.new(|cx| {
+            atlify_gpui::home::HomePanel::new(
+                home.clone(),
+                "Resume podcasts and audiobooks even when your phone is offline.",
+                move || {
+                    let (report, _) = runtime.block_on(lytt_sync::heim::sync(
+                        &home,
+                        &Default::default(),
+                        false,
+                    ))?;
+                    apply_home_positions(&checkpoints, &home)?;
+                    Ok(report)
+                },
+                cx,
+            )
+        });
         let mut this = Lytt {
             home_panel,
             audio_panel,
+            panel: crate::queue::QueuePanel::new(&player),
             player,
             search,
             seek,
             volume,
             filter: Filter::All,
-            query: String::new(),
+            finder: None,
             dragging: false,
             imports: false,
             downloading: Default::default(),
@@ -372,15 +377,24 @@ impl Lytt {
             download_counts: engine.library_store().download_counts().unwrap_or_default(),
             feeds: engine.feeds(),
             playlists: engine.playlists(),
+            sources_open: engine
+                .library_store()
+                .note("sources-open")
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("true"),
             engine,
-            selection: Selection::Library,
-            phone_kind: MediaKindFilter::All,
-            phone_status: PlaybackFilter::Any,
+            selection: Selection::Music,
+            advanced_connection: false,
+            settings_page: crate::settings::Page::General,
+            storage: Default::default(),
             episodes: Vec::new(),
             row_sizes: Rc::new(Vec::new()),
             list_scroll: VirtualListScrollHandle::new(),
             progress: HashMap::new(),
             refreshing: 0,
+            handoff: Default::default(),
             sync_node,
             sync_rt,
             data_dir,
@@ -430,10 +444,17 @@ impl Lytt {
                 self.select(Selection::Feed(id), cx);
             }
             Event::EpisodesChanged => {
+                self.handoff.catalog_changed();
+                self.panel.invalidate(None);
+                self.player.refresh_active();
                 self.reload_episodes();
                 self.count_waiting();
             }
             Event::EpisodeChanged(id) => {
+                self.panel.invalidate(Some(id));
+                if self.player.id() == Some(id) {
+                    self.player.refresh_active();
+                }
                 let fresh = self.engine.episode(id);
                 if fresh.as_ref().is_none_or(|e| !e.state.is_busy()) {
                     self.progress.remove(&id);
@@ -445,7 +466,12 @@ impl Lytt {
                     (None, _)
                         if matches!(
                             self.selection,
-                            Selection::Phone | Selection::Library | Selection::Queue
+                            Selection::Transfers
+                                | Selection::Music
+                                | Selection::Artists
+                                | Selection::Artist(_)
+                                | Selection::Podcasts
+                                | Selection::Audiobooks
                         ) =>
                     {
                         self.reload_episodes()
@@ -508,39 +534,33 @@ impl Lytt {
 
     pub(crate) fn reload_episodes(&mut self) {
         self.episodes = match self.selection {
-            Selection::Library | Selection::Queue => self.library_items(),
+            Selection::Music
+            | Selection::Podcasts
+            | Selection::Audiobooks
+            | Selection::Artist(_)
+            | Selection::Artists => self.library_items(),
             Selection::Latest => self.engine.latest(200),
-            Selection::Phone => self
+            Selection::Transfers => self
                 .engine
                 .taken()
                 .into_iter()
-                .filter(|e| self.phone_kind.matches(e) && self.phone_status.matches(e))
+                .filter(|e| {
+                    matches!(
+                        e.state,
+                        EpisodeState::Queued
+                            | EpisodeState::Downloading
+                            | EpisodeState::Processing
+                            | EpisodeState::Failed
+                    )
+                })
                 .collect(),
             Selection::Playlist(id) => self.engine.playlist_episodes(id),
             Selection::Feed(id) => self.engine.episodes_for_feed(id),
-            Selection::Settings => Vec::new(),
+            Selection::Settings | Selection::Playlists => Vec::new(),
         };
         if self.row_sizes.len() != self.episodes.len() {
             self.row_sizes = Rc::new(vec![size(px(100.), px(ROW_HEIGHT)); self.episodes.len()]);
         }
-    }
-
-    pub(crate) fn set_phone_kind(&mut self, kind: MediaKindFilter, cx: &mut Context<Self>) {
-        if self.phone_kind != kind {
-            self.phone_kind = kind;
-            self.reload_episodes();
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn toggle_phone_status(&mut self, status: PlaybackFilter, cx: &mut Context<Self>) {
-        self.phone_status = if self.phone_status == status {
-            PlaybackFilter::Any
-        } else {
-            status
-        };
-        self.reload_episodes();
-        cx.notify();
     }
 
     pub(crate) fn selected_playlist(&self) -> Option<&Playlist> {
@@ -559,9 +579,13 @@ impl Lytt {
     /// Jump straight to a screen at start-up (see `LYTT_START` in main.rs).
     pub fn start_at(&mut self, start: &str, window: &mut Window, cx: &mut Context<Self>) {
         match start {
-            "phone" | "downloads" => self.select(Selection::Phone, cx),
+            "phone" => self.preferences(crate::settings::Page::Phone, cx),
+            "downloads" => self.select(Selection::Transfers, cx),
+            "podcasts" => self.select(Selection::Podcasts, cx),
+            "audiobooks" => self.select(Selection::Audiobooks, cx),
+            "playlists" => self.select(Selection::Playlists, cx),
             "settings" => self.select(Selection::Settings, cx),
-            "queue" => self.select(Selection::Queue, cx),
+            "queue" => self.show_queue(cx),
             "discover" => self.select(Selection::Latest, cx),
             "feed" => {
                 if let Some(feed) = self.feeds.first() {
@@ -589,6 +613,11 @@ impl Lytt {
         // Leaving a feed clears its "new" markers: they have been seen.
         if let Selection::Feed(id) = self.selection {
             self.engine.mark_seen(id);
+        }
+        if (selection == Selection::Music && self.filter == Filter::InProgress)
+            || matches!(selection, Selection::Artist(_) | Selection::Artists)
+        {
+            self.filter = Filter::All;
         }
         self.selection = selection;
         self.list_scroll = VirtualListScrollHandle::new();
@@ -880,16 +909,16 @@ impl Lytt {
         let note = if feed.downloaded_count > 0 {
             "Episodes that are already on the phone stay there, and stay listed."
         } else {
-            "You can subscribe again at any time."
+            "You can add this source again at any time."
         };
         let engine = self.engine.clone();
         confirm(
             window,
             cx,
-            "Unsubscribe?",
+            "Remove source?",
             feed.title.clone(),
             note,
-            "Unsubscribe",
+            crate::dialogs::Confirmation::Remove("Remove source"),
             move |_, _| engine.remove_feed(id),
         );
     }
@@ -905,22 +934,14 @@ impl Render for Lytt {
         }
         let theme = cx.theme();
         let (background, foreground) = (theme.background, theme.foreground);
+        let width = f32::from(window.viewport_size().width);
+        let panel = self.render_queue(width, cx);
+        let search = self.search_modal(cx);
         div()
             .id("lytt")
+            .relative()
             .key_context("Lytt")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &AddLink, window, cx| this.open_add(window, cx)))
-            .on_action(cx.listener(|this, _: &RefreshAll, _, cx| {
-                this.engine.refresh_all();
-                cx.notify();
-            }))
-            .on_action(
-                cx.listener(|this, _: &ShowLatest, _, cx| this.select(Selection::Library, cx)),
-            )
-            .on_action(cx.listener(|this, _: &ShowPhone, _, cx| this.select(Selection::Phone, cx)))
-            .on_action(
-                cx.listener(|this, _: &ShowSettings, _, cx| this.select(Selection::Settings, cx)),
-            )
             .size_full()
             .flex()
             .flex_col()
@@ -933,8 +954,11 @@ impl Render for Lytt {
                     .flex_1()
                     .min_h_0()
                     .child(self.render_sidebar(cx))
-                    .child(self.render_content(window, cx)),
+                    .child(self.render_content(window, cx))
+                    .children(panel),
             )
             .child(self.now_playing(cx))
+            .child(self.search_trigger(width, cx))
+            .children(search)
     }
 }
