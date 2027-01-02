@@ -1,6 +1,6 @@
 # <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/atlifylabs/standards/main/assets/logos/lytt-dark.svg"><img src="https://raw.githubusercontent.com/atlifylabs/standards/main/assets/logos/lytt-light.svg" width="40" height="40" align="center" alt=""></picture> Lytt (Listen)
 
-> Cross-device offline-first music and podcast player for native desktops, E-Ink phones, and Android with synced queues, playlists, and playback handoff over Iroh 1.7.
+> An offline-first music and podcast player. Sync your queue and playlists, then pick up on your phone where you paused on desktop.
 
 [atlify.com/lytt](https://atlify.com/lytt) · [Releases](https://github.com/atlifylabs/lytt/releases/latest) · [Relay Status](https://atlify.com/status) · `Apache-2.0`
 
@@ -81,7 +81,7 @@ Set `LYTT_DATA_DIR` to a temporary directory to keep experiments separate from y
 
 ## Technical Notes
 
-- **Cross-device continuity:** Pause a track or podcast at your desk and resume at the exact timestamp on your Kompakt or Android phone.
+- **Cross-device continuity:** Pause a track or podcast at your desk and resume at the exact timestamp on your Android phone.
 - **Device builds** require the Android Rust targets and NDK 27.1.12297006. Run `boltffi pack android --release` from `crates/lytt-ffi` to include native libraries before assembling an APK.
 - **Sync scope** covers paired Lytt peers. [Heim](https://github.com/atlifylabs/heim) uses a separate replica protocol and cannot currently serve the Lytt queue or audio library.
 - **Downloads** are on GitHub Releases with `SHA256SUMS.txt`. Version 0.1.0 has no signed self-update manifest. Install the first signed build manually. In later desktop builds, choose **Settings → About → Check for updates**. Lytt verifies both the manifest and the installer using [its public key](release/minisign.pub) and checks the version before installation. Checks run on request. Debug builds and builds without `self-update` link to the releases page.
