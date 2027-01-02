@@ -272,6 +272,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        LyttHome.schedule(this)
         resumed = true
         hasPermission = ContextCompat.checkSelfPermission(
             this,

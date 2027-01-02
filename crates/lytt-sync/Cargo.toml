@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+atlify-heim.workspace = true
+postcard.workspace = true
+rusqlite.workspace = true
 anyhow.workspace = true
 atlify-identity.workspace = true
 atlify-net.workspace = true

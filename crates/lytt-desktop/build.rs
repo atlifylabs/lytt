@@ -4,6 +4,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/lytt.rc");
     println!("cargo:rerun-if-changed=assets/lytt.ico");
+    println!("cargo:rerun-if-changed=assets/lytt-dark.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         embed_resource::compile(
             "assets/lytt.rc",

@@ -17,6 +17,7 @@ androidx-activity-compose = { module = "androidx.activity:activity-compose", ver
 androidx-compose-material-icons-extended = { module = "androidx.compose.material:material-icons-extended", version.ref = "materialIconsExtended" }
 androidx-media = { module = "androidx.media:media", version.ref = "androidxMedia" }
 mudita-mmd = { module = "com.mudita:MMD", version.ref = "muditaMmd" }
+atlify-heim = { module = "com.atlify:heim", version.ref = "atlifyAndroid" }
 atlify-core = { module = "com.atlify:core", version.ref = "atlifyAndroid" }
 atlify-runtime = { module = "com.atlify:runtime", version.ref = "atlifyAndroid" }
 atlify-scanner = { module = "com.atlify:scanner", version.ref = "atlifyAndroid" }

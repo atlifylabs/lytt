@@ -148,6 +148,7 @@ private sealed interface Screen {
     data object ConfirmClearQueue : Screen
     data object NeedWriteAccess : Screen
     data object Settings : Screen
+    data object Heim : Screen
     data object DesktopSync : Screen
     data object ScanDesktopQr : Screen
 }
@@ -541,10 +542,15 @@ fun MusicApp(
                 syncState = syncState,
                 onAppearanceChange = onAppearanceChange,
                 onOpenDesktopSync = { push(Screen.DesktopSync) },
+                onHome = { push(Screen.Heim) },
                 canWriteFiles = canWriteFiles,
                 onOpenAllFilesSettings = onOpenAllFilesSettings,
                 onBack = { pop() },
             )
+            return
+        }
+        Screen.Heim -> {
+            HeimScreen() { pop() }
             return
         }
         Screen.DesktopSync -> {
@@ -2204,6 +2210,7 @@ private fun SettingsScreen(
     syncState: UiSyncState,
     onAppearanceChange: (AtlifyAppearance) -> Unit,
     onOpenDesktopSync: () -> Unit,
+    onHome: () -> Unit,
     canWriteFiles: Boolean,
     onOpenAllFilesSettings: () -> Unit,
     onBack: () -> Unit,
@@ -2231,6 +2238,8 @@ private fun SettingsScreen(
                 detail = syncDetail,
                 onClick = onOpenDesktopSync,
             )
+            val home by LyttHome.state.collectAsState()
+            SettingsNavRow(title = "Heim", detail = home.status, onClick = onHome)
             Column(
                 Modifier
                     .fillMaxWidth()

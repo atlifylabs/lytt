@@ -342,6 +342,10 @@ class LyttSyncService : Service() {
     }
 
     companion object {
+        internal fun homeUpdated() {
+            _syncState.value = _syncState.value.copy(filesVersion = _syncState.value.filesVersion + 1)
+        }
+
         private const val TAG = "LyttSync"
         private const val CHANNEL_ID = "lytt_iroh_sync"
         private const val NOTIF_ID = 4202

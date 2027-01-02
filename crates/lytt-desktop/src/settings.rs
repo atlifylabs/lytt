@@ -124,6 +124,7 @@ impl Lytt {
                             .child("Settings"),
                     )
                     .child(iroh_section)
+                    .child(self.home_panel.clone())
                     .child(
                         section(format!("On the {phone}"), cx)
                             .child(row(

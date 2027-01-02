@@ -483,6 +483,22 @@ impl Engine {
         lock(&self.inner.transfer).clone()
     }
 
+    pub fn playback_paths(&self) -> Result<Vec<String>> {
+        Ok(self
+            .inner
+            .store
+            .with_local_or_device()?
+            .into_iter()
+            .filter_map(|e| e.device_path)
+            .collect())
+    }
+    pub fn import_checkpoints(&self, states: &HashMap<String, PlaybackCheckpoint>) -> Result<()> {
+        if self.inner.store.apply_checkpoints(states)? {
+            self.inner.emit(Event::EpisodesChanged);
+        }
+        Ok(())
+    }
+
     pub fn data_dir(&self) -> &Path {
         &self.inner.paths.data_dir
     }
@@ -3433,28 +3449,17 @@ impl Inner {
     /// Read listened flags and playback positions mirrored by Kompakt Music.
     /// Returns `true` if the snapshot changed and was newly applied.
     fn sync_playback_states_from_device(&self, adb: &Adb, info: &DeviceInfo) -> bool {
-        #[derive(serde::Deserialize)]
-        struct Entry {
-            #[serde(default)]
-            listened: bool,
-            #[serde(default)]
-            position_ms: u64,
-        }
         let Some(raw) = adb.read_text(&info.serial, PLAYBACK_STATE_REMOTE) else {
             return false;
         };
         if lock(&self.last_playback_state_raw).as_deref() == Some(raw.as_str()) {
             return false;
         }
-        let Ok(parsed) = serde_json::from_str::<HashMap<String, Entry>>(&raw) else {
+        let Ok(states) = serde_json::from_str::<HashMap<String, PlaybackCheckpoint>>(&raw) else {
             log::warn!("could not parse {PLAYBACK_STATE_REMOTE}");
             return false;
         };
-        let states: HashMap<String, (bool, u32)> = parsed
-            .into_iter()
-            .map(|(path, e)| (path, (e.listened, (e.position_ms / 1000) as u32)))
-            .collect();
-        if let Err(err) = self.store.apply_playback_states(&states) {
+        if let Err(err) = self.store.apply_checkpoints(&states) {
             log::warn!("applying playback states: {err:#}");
             return false;
         }

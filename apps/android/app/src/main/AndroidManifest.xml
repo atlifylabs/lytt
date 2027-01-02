@@ -13,12 +13,22 @@
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
+    <queries>
+        <package android:name="${homePeer}" />
+    </queries>
+
     <application
         android:label="Lytt"
         android:icon="@drawable/ic_lytt"
         android:theme="@style/EinkTheme"
         android:requestLegacyExternalStorage="true"
         android:allowBackup="false">
+        <!-- This private activity requests access to this app’s collection only. -->
+        <activity
+            android:name=".HomeAccess"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:windowSoftInputMode="adjustResize" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

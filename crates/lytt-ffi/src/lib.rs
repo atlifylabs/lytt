@@ -20,6 +20,24 @@ fn ffi_err(e: impl std::fmt::Display) -> LyttFfiError {
     }
 }
 
+/// Foreground, user-initiated phone setup. Only the Android UI selects an operation.
+#[export]
+pub fn phone_home(data_dir: String, action: String, input: String) -> Result<String, LyttFfiError> {
+    if !matches!(
+        action.as_str(),
+        "start-client" | "confirm-client" | "discard-client"
+    ) {
+        return Err(ffi_err("Unsupported connection request"));
+    }
+    let home = atlify_heim::Home::new(std::path::Path::new(&data_dir), atlify_heim::App::Lytt);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(ffi_err)?
+        .block_on(home.phone_action(&action, input))
+        .map_err(ffi_err)
+}
+
 #[data]
 #[derive(Clone, Debug)]
 pub struct FfiSyncStatus {
@@ -109,12 +127,37 @@ impl StorageCallback for KotlinStorageBridge {
 
 #[export]
 pub struct LyttNode {
+    home: atlify_heim::Home,
     rt: tokio::runtime::Runtime,
     node: LyttSyncNode,
 }
 
 #[export]
 impl LyttNode {
+    pub fn import_heim(&self, bytes: Vec<u8>) -> Result<String, LyttFfiError> {
+        self.home.import(&bytes).map_err(ffi_err)
+    }
+    pub fn heim_device(&self) -> Result<String, LyttFfiError> {
+        if !self.home.configured() {
+            return Ok(String::new());
+        }
+        self.home.device().map_err(ffi_err)
+    }
+    pub fn heim_enabled(&self) -> bool {
+        self.home.enabled()
+    }
+    pub fn enable_heim(&self, on: bool) -> Result<(), LyttFfiError> {
+        self.home.set_enabled(on).map_err(ffi_err)
+    }
+    pub fn sync_heim(&self, snapshot: String) -> Result<String, LyttFfiError> {
+        let local = serde_json::from_str(&snapshot).map_err(ffi_err)?;
+        let (report, edits) = self
+            .rt
+            .block_on(lytt_sync::heim::sync(&self.home, &local, true))
+            .map_err(ffi_err)?;
+        serde_json::to_string(&(report, edits)).map_err(ffi_err)
+    }
+
     pub fn open(
         data_dir: String,
         storage_root: String,
@@ -128,8 +171,9 @@ impl LyttNode {
             .map_err(ffi_err)?;
         let bridge = Arc::new(KotlinStorageBridge { cb: callback });
         let root = (!storage_root.trim().is_empty()).then(|| PathBuf::from(storage_root));
+        let home = atlify_heim::Home::new(std::path::Path::new(&data_dir), atlify_heim::App::Lytt);
         let node = LyttSyncNode::open(data_dir, root, device_name, bridge).map_err(ffi_err)?;
-        Ok(Self { rt, node })
+        Ok(Self { rt, node, home })
     }
 
     pub fn start_sync_with_mode(&self, direct_only: bool) -> Result<FfiSyncStatus, LyttFfiError> {

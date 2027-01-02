@@ -88,6 +88,11 @@ const MIGRATIONS: &[&str] = &[
     // 3: playback progress and listened state mirrored from Kompakt Music.
     "ALTER TABLE episodes ADD COLUMN listened INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE episodes ADD COLUMN playback_pos_secs INTEGER NOT NULL DEFAULT 0;",
+    // 4: Retain exact resume time and observation order across both sync paths.
+    "ALTER TABLE episodes ADD COLUMN resume_ms INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE episodes ADD COLUMN last_played_at INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE episodes ADD COLUMN observed_at INTEGER NOT NULL DEFAULT 0;
+     UPDATE episodes SET resume_ms = playback_pos_secs * 1000;",
 ];
 
 const EPISODE_COLUMNS: &str = "e.id, e.feed_id, COALESCE(f.title, e.show), e.guid, e.title, \
@@ -941,11 +946,46 @@ impl Store {
     pub fn clear_device_path_for_all(&self, path: &str) -> Result<()> {
         self.conn().execute(
             "UPDATE episodes SET device_path = NULL, remove_pending = 0, sent_at = NULL, \
-             listened = 0, playback_pos_secs = 0 \
+             listened = 0, playback_pos_secs = 0, resume_ms = 0, last_played_at = 0, observed_at = 0 \
              WHERE device_path = ?1",
             params![path],
         )?;
         Ok(())
+    }
+
+    /// A partial Heim page and a direct update both touch only known tracks.
+    /// An older observation can never move a newer bookmark forward or back.
+    pub fn apply_checkpoints(
+        &self,
+        states: &std::collections::HashMap<String, PlaybackCheckpoint>,
+    ) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut changed = false;
+        {
+            let mut update = tx.prepare(
+                "UPDATE episodes SET listened=?2, playback_pos_secs=?3, resume_ms=?4,
+                last_played_at=?5,observed_at=?6 WHERE device_path=?1 AND observed_at<=?6
+                AND (listened<>?2 OR resume_ms<>?4 OR last_played_at<>?5 OR observed_at<>?6)",
+            )?;
+            for (path, p) in states {
+                let stamp = p.modified_at.max(p.last_played_at);
+                anyhow::ensure!(
+                    p.position_ms / 1000 <= u32::MAX.into() && stamp <= i64::MAX as u64,
+                    "invalid position"
+                );
+                changed |= update.execute(params![
+                    path,
+                    p.listened,
+                    p.position_ms / 1000,
+                    p.position_ms,
+                    p.last_played_at,
+                    stamp
+                ])? > 0;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// Apply playback progress and listened flags mirrored from Kompakt Music
@@ -957,13 +997,13 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute(
-            "UPDATE episodes SET listened = 0, playback_pos_secs = 0 \
+            "UPDATE episodes SET listened = 0, playback_pos_secs = 0, resume_ms = 0, last_played_at = 0, observed_at = 0 \
              WHERE device_path IS NOT NULL",
             [],
         )?;
         {
             let mut stmt = tx.prepare(
-                "UPDATE episodes SET listened = ?2, playback_pos_secs = ?3 \
+                "UPDATE episodes SET listened = ?2, playback_pos_secs = ?3, resume_ms = ?3 * 1000 \
                  WHERE device_path = ?1",
             )?;
             for (path, (listened, pos_secs)) in states {
@@ -1579,5 +1619,47 @@ mod tests {
         assert_eq!(store.playlist_episodes(pid).unwrap().len(), 1);
         store.delete_playlist(pid).unwrap();
         assert!(store.playlists().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+    use std::collections::HashMap;
+    #[test]
+    fn partial_updates_rewind_reset_and_replay() -> Result<()> {
+        let db = Store::open_in_memory()?;
+        for path in ["Music/a", "Music/b"] {
+            db.insert_device_file(path, "Test", "Track", 4, None)?;
+        }
+        let apply = |path: &str, position_ms, modified_at| {
+            db.apply_checkpoints(&HashMap::from([(
+                path.into(),
+                PlaybackCheckpoint {
+                    position_ms,
+                    modified_at,
+                    ..Default::default()
+                },
+            )]))
+        };
+        assert!(apply("Music/a", 91023, 10)?);
+        assert!(apply("Music/b", 40503, 6)?);
+        assert!(apply("Music/a", 2233, 11)?);
+        assert!(!apply("Music/a", 91023, 10)?);
+        assert_eq!(
+            db.episode(db.episodes_with_device_path("Music/a")?[0])?
+                .unwrap()
+                .playback_pos_secs,
+            2
+        );
+        assert!(apply("Music/a", 0, 12)?);
+        assert!(!db.apply_checkpoints(&HashMap::new())?);
+        assert_eq!(
+            db.episode(db.episodes_with_device_path("Music/b")?[0])?
+                .unwrap()
+                .playback_pos_secs,
+            40
+        );
+        Ok(())
     }
 }

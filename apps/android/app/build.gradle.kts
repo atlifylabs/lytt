@@ -14,6 +14,7 @@ android {
     ndkVersion = "27.1.12297006"
 
     defaultConfig {
+        manifestPlaceholders["homePeer"] = "com.atlify.heim"
         applicationId = "com.atlify.lytt"
         minSdk = 31
         targetSdk = 31
@@ -76,6 +77,7 @@ android {
 kotlin { compilerOptions { jvmTarget = JvmTarget.JVM_17 } }
 
 dependencies {
+    implementation(libs.atlify.heim)
     implementation(libs.atlify.core)
     implementation(libs.atlify.runtime)
     implementation(libs.atlify.scanner)

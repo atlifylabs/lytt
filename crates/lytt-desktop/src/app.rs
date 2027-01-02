@@ -123,6 +123,7 @@ pub struct ProgressInfo {
 }
 
 pub struct Lytt {
+    pub(crate) home_panel: Entity<atlify_gpui::home::HomePanel>,
     pub(crate) engine: Engine,
     pub(crate) feeds: Vec<Feed>,
     pub(crate) playlists: Vec<Playlist>,
@@ -245,7 +246,20 @@ impl Lytt {
         let sync_status = sync_node.status();
         let paired_peers = sync_node.list_paired_peers();
 
+        let home = atlify_heim::Home::new(&data_dir, atlify_heim::App::Lytt);
+        let player = engine.clone();
+        let runtime = sync_rt.clone();
+        let home_panel=cx.new(|cx|atlify_gpui::home::HomePanel::new(home.clone(),
+          "Follow listening progress from your phone for tracks with the same media path. Audio stays on your devices.",
+          move ||{
+              let paths=player.playback_paths()?.into_iter().map(|p|(p,Default::default())).collect();
+              let (report,edits)=runtime.block_on(lytt_sync::heim::sync(&home,&paths,false))?;
+              let states=edits.into_iter().map(|(path,p)|(path,lytt_core::PlaybackCheckpoint{position_ms:p.position_ms,listened:p.listened,last_played_at:p.last_played_at,modified_at:p.modified_at})).collect();
+              player.import_checkpoints(&states)?;
+              Ok(report)
+          },cx));
         let mut this = Lytt {
+            home_panel,
             settings: engine.settings(),
             device: engine.device_status(),
             transfer: engine.transfer_state(),
@@ -763,6 +777,8 @@ impl Lytt {
 
 impl Render for Lytt {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(windows)]
+        atlify_gpui::apply_window_icon(window, cx.theme().is_dark());
         // Keyboard shortcuts need the focus to be somewhere inside the view.
         if window.focused(cx).is_none() {
             self.focus.focus(window, cx);

@@ -11,6 +11,8 @@ name = "lytt_ffi"
 crate-type = ["staticlib", "cdylib"]
 
 [dependencies]
+atlify-heim.workspace = true
+serde_json.workspace = true
 anyhow.workspace = true
 boltffi.workspace = true
 log.workspace = true

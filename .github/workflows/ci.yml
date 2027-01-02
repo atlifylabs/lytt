@@ -24,6 +24,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: atlifylabs/android
+          ref: a5e312238c61b8dd4cff32a676d7710d14d631a8
           path: android
 
       - name: Setup Rust toolchain

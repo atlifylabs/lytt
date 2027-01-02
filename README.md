@@ -14,6 +14,33 @@ For Linux x86_64 and Apple Silicon. [Review the installer](https://www.atlify.co
 curl -fsSL https://www.atlify.com/lytt.sh | bash
 ```
 
+## Heim (Home) preview
+
+The phone publishes listened status, playback position, last playback time and explicit resets. Another player can resume the same relative path under Music, Podcasts or Audiobooks. The desktop reads checkpoints for its library. Audio, file paths, artwork, queues and playlists stay outside the Heim records. Moving a file to a different relative path changes its identity.
+
+Heim is optional and starts off. Use matching development builds and a test profile for the [Atlify Home preview](https://github.com/atlifylabs/heim/tree/feat/atlify-home#atlify-home-preview). The public release installer above doesn’t include this flow.
+
+Set up your home in [Heim on Android](https://github.com/atlifylabs/heim/blob/feat/atlify-home/clients/README.md). On this phone, open **Settings → Heim → Connect to Heim** in Lytt and approve its request in Heim. On Windows, open **Heim → Connect apps** and select Lytt. Check the permissions and verification code in **Heim → Add computer** on Android. You can also request just this app from its Windows settings. Either side can join first.
+
+Enable sync separately on each side. Manage access and save a recovery kit in Heim on Android. Windows Heim can check storage and revoke other approvals. Both managers can close between changes. Keep separate backups.
+
+Lytt checks when it opens and shortly after playback changes. Desktop Sync can stay off. If the phone is offline or the app stops before uploading, the next check can still publish the saved position. The desktop needs the same relative track path in its own library. Use **Sync now** before leaving the network if necessary.
+
+### Older v1 nodes
+
+Import the same private file in **Settings → Heim → Import setup file** on both devices, authorize the two displayed IDs individually on your home, then enable sync. Pause keeps pending changes on this device. A successful upload confirms storage on Heim. Another device still needs to check in.
+
+Create a separate setup file for each app on a trusted computer with the [SDK preview](https://github.com/atlifylabs/sdk/pull/3). Supply a fresh pairing ticket from a verified test home and a direct UDP address reachable by both clients.
+
+```sh
+umask 077
+atlify-heim invite --app lytt --address "$HEIM_ADDRESS" --out lytt.heim < ticket
+```
+
+Treat the file as a key. Transfer it privately and remove it after import. Keep copies of membership off the server. This preview has no automatic key rotation or history pruning.
+
+Run the two-client test with `HEIM_TEST_BIN="$(command -v heim)" cargo test --locked -p lytt-sync --lib paired_apps_resume_through_home -- --ignored`. It uses a temporary local home.
+
 ## Architecture
 
 | Component | Stack | Responsibility |

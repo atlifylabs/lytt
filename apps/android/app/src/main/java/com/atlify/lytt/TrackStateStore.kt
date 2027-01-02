@@ -18,6 +18,7 @@ data class TrackState(
     val publishedAtSec: Long? = null,
     val publishedYearOnly: Boolean = false,
     val fileMtimeMs: Long = 0L,
+    val modifiedAt: Long = 0L,
 )
 
 /**
@@ -28,7 +29,9 @@ data class TrackState(
  * so desktop tools like Lytt can display listened / in-progress status.
  */
 class TrackStateStore(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "track_state.db", null, 2) {
+    SQLiteOpenHelper(context.applicationContext, "track_state.db", null, 3) {
+
+    private val app = context.applicationContext
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -42,7 +45,8 @@ class TrackStateStore(context: Context) :
                 last_played_at INTEGER NOT NULL DEFAULT 0,
                 published_at_sec INTEGER,
                 published_year_only INTEGER NOT NULL DEFAULT 0,
-                file_mtime_ms INTEGER NOT NULL DEFAULT 0
+                file_mtime_ms INTEGER NOT NULL DEFAULT 0,
+                modified_at INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
         )
@@ -53,6 +57,9 @@ class TrackStateStore(context: Context) :
             db.execSQL("ALTER TABLE track_state ADD COLUMN published_at_sec INTEGER")
             db.execSQL("ALTER TABLE track_state ADD COLUMN published_year_only INTEGER NOT NULL DEFAULT 0")
             db.execSQL("ALTER TABLE track_state ADD COLUMN file_mtime_ms INTEGER NOT NULL DEFAULT 0")
+        }
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE track_state ADD COLUMN modified_at INTEGER NOT NULL DEFAULT 0")
         }
     }
 
@@ -66,6 +73,7 @@ class TrackStateStore(context: Context) :
         if (st.publishedAtSec != null) put("published_at_sec", st.publishedAtSec) else putNull("published_at_sec")
         put("published_year_only", if (st.publishedYearOnly) 1 else 0)
         put("file_mtime_ms", st.fileMtimeMs)
+        put("modified_at", st.modifiedAt)
     }
 
     private val allColumns = arrayOf(
@@ -78,6 +86,7 @@ class TrackStateStore(context: Context) :
         "published_at_sec",
         "published_year_only",
         "file_mtime_ms",
+        "modified_at",
     )
 
     @Synchronized
@@ -100,6 +109,7 @@ class TrackStateStore(context: Context) :
                     publishedAtSec = if (c.isNull(6)) null else c.getLong(6),
                     publishedYearOnly = c.getInt(7) != 0,
                     fileMtimeMs = c.getLong(8),
+                    modifiedAt = c.getLong(9),
                 )
             }
         }
@@ -126,6 +136,7 @@ class TrackStateStore(context: Context) :
                     publishedAtSec = if (c.isNull(6)) null else c.getLong(6),
                     publishedYearOnly = c.getInt(7) != 0,
                     fileMtimeMs = c.getLong(8),
+                    modifiedAt = c.getLong(9),
                 )
             }
         }
@@ -138,9 +149,11 @@ class TrackStateStore(context: Context) :
         val updated = existing.copy(
             positionMs = positionMs.coerceAtLeast(0L),
             isListened = markListened ?: existing.isListened,
+            modifiedAt = maxOf(System.currentTimeMillis(), existing.modifiedAt + 1),
             lastPlayedAt = System.currentTimeMillis(),
         )
         writableDatabase.insertWithOnConflict("track_state", null, toContentValues(updated), SQLiteDatabase.CONFLICT_REPLACE)
+        LyttHome.schedule(app, edited = true)
         exportSnapshot()
     }
 
@@ -150,8 +163,10 @@ class TrackStateStore(context: Context) :
         val updated = existing.copy(
             positionMs = if (listened) 0L else existing.positionMs,
             isListened = listened,
+            modifiedAt = maxOf(System.currentTimeMillis(), existing.modifiedAt + 1),
         )
         writableDatabase.insertWithOnConflict("track_state", null, toContentValues(updated), SQLiteDatabase.CONFLICT_REPLACE)
+        LyttHome.schedule(app, edited = true)
         exportSnapshot()
     }
 
@@ -205,6 +220,7 @@ class TrackStateStore(context: Context) :
                         positionMs = entry.optLong("position_ms", 0L).coerceAtLeast(0L),
                         isListened = entry.optBoolean("listened", false),
                         lastPlayedAt = entry.optLong("last_played_at", 0L),
+                        modifiedAt = entry.optLong("modified_at", 0L),
                     )
                     writableDatabase.insertWithOnConflict(
                         "track_state",
@@ -221,6 +237,56 @@ class TrackStateStore(context: Context) :
         }
     }
 
+    // Paths only cross the in-process bridge. Rust transmits opaque item IDs.
+    private var observed: Map<String, TrackState> = emptyMap()
+
+    @Synchronized
+    internal fun snapshotForHome(): String {
+        observed = allStates()
+        val json = JSONObject()
+        for ((path, st) in observed) {
+            json.put(path, JSONObject().apply {
+                put("position_ms", st.positionMs)
+                put("listened", st.isListened)
+                put("last_played_at", st.lastPlayedAt)
+                put("modified_at", st.modifiedAt)
+            })
+        }
+        return json.toString()
+    }
+
+    @Synchronized
+    internal fun receiveHome(changes: JSONObject): Boolean {
+        var changed = false
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (path in changes.keys()) {
+                val before = observed[path] ?: continue
+                val entry = changes.getJSONObject(path)
+                // An intervening pause, seek or reset on this player always
+                // gets its own upload before a remote edit can replace it.
+                val values = ContentValues().apply {
+                    put("position_ms", entry.getLong("position_ms"))
+                    put("is_listened", if (entry.getBoolean("listened")) 1 else 0)
+                    put("last_played_at", entry.getLong("last_played_at"))
+                    put("modified_at", entry.getLong("modified_at"))
+                }
+                if (db.update("track_state", values,
+                    "path=? AND modified_at=? AND last_played_at=? AND position_ms=? AND is_listened=?",
+                    arrayOf(path, before.modifiedAt.toString(), before.lastPlayedAt.toString(),
+                        before.positionMs.toString(), if (before.isListened) "1" else "0")
+                ) > 0) changed = true
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+            observed = emptyMap()
+        }
+        if (changed) exportSnapshot()
+        return changed
+    }
+
     @Synchronized
     fun exportSnapshot() {
         if (!Environment.isExternalStorageManager()) return
@@ -229,11 +295,12 @@ class TrackStateStore(context: Context) :
             if (!musicDir.exists() && !musicDir.mkdirs()) return
             val root = JSONObject()
             for ((path, st) in allStates()) {
-                if (!st.isListened && st.positionMs < 1000L) continue
+                if (!st.isListened && st.positionMs < 1000L && st.modifiedAt == 0L) continue
                 val entry = JSONObject().apply {
                     put("listened", st.isListened)
                     put("position_ms", st.positionMs)
                     put("last_played_at", st.lastPlayedAt)
+                    put("modified_at", st.modifiedAt)
                 }
                 root.put(path, entry)
             }

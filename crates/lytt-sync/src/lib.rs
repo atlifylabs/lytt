@@ -3,6 +3,7 @@
 //! Runs identically on desktop (`lytt-desktop`) and Android (`lytt-ffi`), using mutually
 //! authenticated Ed25519 Iroh connections over `/atlify/lytt/sync/1`.
 
+pub mod heim;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};

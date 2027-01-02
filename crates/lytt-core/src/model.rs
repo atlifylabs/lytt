@@ -594,3 +594,13 @@ mod tests {
         assert_eq!(stub_episode(None, None).open_url(), None);
     }
 }
+
+/// A complete observation of one track. An explicit zero is a user reset.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct PlaybackCheckpoint {
+    pub listened: bool,
+    pub position_ms: u64,
+    pub last_played_at: u64,
+    pub modified_at: u64,
+}
