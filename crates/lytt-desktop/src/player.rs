@@ -4,6 +4,8 @@ use crate::catalog::{Catalog, Track};
 use anyhow::{Result, ensure};
 use atlify_heim::files::Source as Location;
 use lytt_core::{Episode, EpisodeId};
+use lytt_sync::listening::{Control, Lineup};
+use rand::seq::SliceRandom as _;
 use rodio::{Decoder, OutputStreamBuilder, Sink, Source, buffer::SamplesBuffer};
 use std::{
     io::{self, BufReader, Read, Seek, SeekFrom},
@@ -188,7 +190,15 @@ pub struct Player {
     pub catalog: Catalog,
     pub queue: Vec<EpisodeId>,
     pub current: Option<Episode>,
-    pub repeat: bool,
+    pub repeat: u8,
+    pub shuffle: bool,
+    pub name: String,
+    pub manual: usize,
+    pub dirty: bool,
+    original: Vec<EpisodeId>,
+    pub remote: Option<(String, u64)>,
+    pub failed_command: Arc<std::sync::atomic::AtomicBool>,
+    serial: Arc<tokio::sync::Mutex<()>>,
     pub volume: f32,
     pub view: View,
     active: Option<Shared>,
@@ -220,9 +230,17 @@ impl Player {
         Self {
             catalog,
             current: None,
+            manual: queue.len(),
             queue,
             volume,
-            repeat: false,
+            repeat: 0,
+            shuffle: false,
+            name: String::new(),
+            dirty: false,
+            original: vec![],
+            remote: None,
+            failed_command: Default::default(),
+            serial: Default::default(),
             view: Default::default(),
             active: None,
             saved: Instant::now(),
@@ -231,10 +249,158 @@ impl Player {
     pub fn id(&self) -> Option<EpisodeId> {
         self.current.as_ref().map(|e| e.id)
     }
-    fn persist(&self) {
+    fn remember_queue(&self) {
         if let Ok(q) = serde_json::to_string(&self.queue) {
             let _ = self.catalog.engine.library_store().set_note("queue", &q);
         }
+    }
+
+    pub fn split(&self) -> usize {
+        self.queue
+            .iter()
+            .position(|id| Some(*id) == self.id())
+            .map_or(0, |i| i + 1)
+    }
+    fn lineup(&self) -> Option<Lineup> {
+        let index: std::collections::HashMap<_, _> = self
+            .catalog
+            .engine
+            .library_store()
+            .library()
+            .ok()?
+            .into_iter()
+            .filter_map(|e| Some((e.id, e.library.audio_id?)))
+            .collect();
+        let keys = |ids: &[EpisodeId]| {
+            ids.iter()
+                .map(|i| index.get(i).cloned())
+                .collect::<Option<Vec<_>>>()
+        };
+        Some(Lineup {
+            items: keys(&self.queue)?,
+            manual: self.manual.min(self.queue.len()),
+            original: keys(&self.original)?,
+            name: self.name.clone(),
+            shuffle: self.shuffle,
+            repeat: self.repeat,
+        })
+    }
+    fn persist(&mut self) {
+        self.remember_queue();
+        self.dirty = true;
+        self.flush();
+    }
+    pub fn flush(&mut self) {
+        if self.dirty
+            && let Some(q) = self.lineup()
+            && self.catalog.node.edit_lineup(q).is_ok()
+        {
+            self.dirty = false;
+        }
+    }
+    pub fn apply_lineup(&mut self, q: &Lineup) {
+        if self.dirty {
+            return;
+        }
+        let Ok(items) = self.catalog.engine.library_store().library() else {
+            return;
+        };
+        let index: std::collections::HashMap<_, _> = items
+            .into_iter()
+            .filter_map(|e| Some((e.library.audio_id?, e.id)))
+            .collect();
+        let ids = |keys: &[String]| {
+            keys.iter()
+                .filter_map(|k| index.get(k).copied())
+                .collect::<Vec<_>>()
+        };
+        let queue = ids(&q.items);
+        if queue != self.queue {
+            self.queue = queue;
+            self.remember_queue();
+        }
+        self.manual = ids(&q.items[..q.manual]).len();
+        self.original = ids(&q.original);
+        self.name = q.name.clone();
+        self.shuffle = q.shuffle;
+        self.repeat = q.repeat;
+    }
+    pub fn mirror(&mut self, peer: String, token: u64, now: &lytt_sync::Playing, track: Episode) {
+        if self.active.is_some() {
+            self.stop(false);
+        }
+        self.remote = Some((peer, token));
+        self.current = Some(track);
+        self.view = View {
+            paused: !now.playing,
+            pos: now.position_ms,
+            total: now.duration_ms,
+            ..Default::default()
+        };
+    }
+    pub fn disconnect(&mut self) {
+        if self.remote.take().is_some() {
+            self.stop(false);
+        }
+    }
+    fn send(&mut self, kind: &str, position: u64, id: Option<EpisodeId>) -> bool {
+        let Some((peer, token)) = self.remote.clone() else {
+            return false;
+        };
+        let mut cmd = Control {
+            kind: kind.into(),
+            position,
+            token,
+            ..Default::default()
+        };
+        if let Some(id) = id {
+            let Some(digest) = self
+                .catalog
+                .engine
+                .episode(id)
+                .and_then(|e| e.library.audio_id)
+            else {
+                self.failed_command
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return true;
+            };
+            cmd.id = digest;
+            cmd.queue = self.lineup();
+        }
+        let node = self.catalog.node.clone();
+        let warn = self.failed_command.clone();
+        let serial = self.serial.clone();
+        self.catalog.rt.spawn(async move {
+            let _lock = serial.lock().await;
+            if node.command(&peer, cmd).await.is_err() {
+                warn.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+        true
+    }
+    pub fn cycle_repeat(&mut self) {
+        self.repeat = (self.repeat + 1) % 3;
+        self.persist();
+    }
+    pub fn toggle_shuffle(&mut self) {
+        let first = self.split();
+        self.shuffle = !self.shuffle;
+        if self.shuffle {
+            self.original = self.queue[self.manual..].to_vec();
+            self.queue[first..self.manual.max(first)].shuffle(&mut rand::rng());
+            self.queue[self.manual.max(first)..].shuffle(&mut rand::rng());
+        } else {
+            let order: std::collections::HashMap<_, _> = self
+                .original
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (*k, i))
+                .collect();
+            self.queue[self.manual..]
+                .sort_by_key(|id| order.get(id).copied().unwrap_or(usize::MAX));
+            self.original.clear();
+        }
+        self.persist();
     }
     fn save(&mut self, pos: u64) {
         if let Some(id) = self.id() {
@@ -266,13 +432,28 @@ impl Player {
         self.stop(false);
     }
     pub fn start(&mut self, id: EpisodeId) {
-        self.start_at(id, None)
+        if !self.queue.contains(&id) {
+            self.play_next(id);
+        }
+        if let Some(i) = self.queue.iter().position(|k| *k == id)
+            && i >= self.manual
+        {
+            self.queue.drain(self.manual..i);
+            let live: std::collections::HashSet<_> = self.queue.iter().copied().collect();
+            self.original.retain(|k| live.contains(k));
+            self.manual += 1;
+            self.persist();
+        }
+        if !self.send("select", 0, Some(id)) {
+            self.start_at(id, None)
+        }
     }
     pub fn continue_at(&mut self, id: EpisodeId, position: u64) {
         if !self.queue.contains(&id) {
             self.queue.push(id);
             self.persist();
         }
+        self.remote = None;
         self.start_at(id, Some(position))
     }
     fn start_at(&mut self, id: EpisodeId, position: Option<u64>) {
@@ -315,10 +496,30 @@ impl Player {
             }
         });
     }
-    pub fn replace(&mut self, ids: Vec<EpisodeId>, first: EpisodeId) {
-        self.queue = ids;
+    pub fn replace(&mut self, ids: Vec<EpisodeId>, first: EpisodeId, shuffle: bool, name: &str) {
+        let pending = self.queue[self.split().min(self.manual)..self.manual]
+            .iter()
+            .copied()
+            .filter(|k| *k != first);
+        let mut queue: Vec<_> = std::iter::once(first).chain(pending).collect();
+        self.manual = queue.len();
+        let chosen: std::collections::HashSet<_> = queue.iter().copied().collect();
+        let begin = if shuffle {
+            0
+        } else {
+            ids.iter().position(|k| *k == first).map_or(0, |i| i + 1)
+        };
+        queue.extend(ids[begin..].iter().filter(|k| !chosen.contains(*k)));
+        self.original.clear();
+        if shuffle {
+            self.original = queue[self.manual..].to_vec();
+            queue[self.manual..].shuffle(&mut rand::rng());
+        }
+        self.queue = queue;
+        self.name = name.to_owned();
+        self.shuffle = shuffle;
         self.persist();
-        self.start(first)
+        self.start(first);
     }
     pub fn refresh_active(&mut self) {
         let (Some(state), Some(current)) = (&self.active, &self.current) else {
@@ -342,59 +543,78 @@ impl Player {
         }
     }
 
+    fn detach_item(&mut self, id: EpisodeId) {
+        if let Some(i) = self.queue.iter().position(|x| *x == id) {
+            self.queue.remove(i);
+            if i < self.manual {
+                self.manual -= 1;
+            }
+            self.original.retain(|k| *k != id);
+        }
+    }
     pub fn play_next(&mut self, id: EpisodeId) {
         if self.id() == Some(id) {
             return;
         }
-        self.queue.retain(|v| *v != id);
-        let index = self
-            .id()
-            .and_then(|v| self.queue.iter().position(|k| *k == v))
-            .map_or(0, |i| i + 1);
-        self.queue.insert(index, id);
+        self.detach_item(id);
+        self.queue.insert(self.split(), id);
+        self.manual += 1;
         self.persist();
     }
     pub fn reorder(&mut self, id: EpisodeId, target: EpisodeId) {
+        if self.id() == Some(id) || self.id() == Some(target) {
+            return;
+        }
         if reorder(&mut self.queue, id, target) {
             self.persist();
         }
     }
-    pub fn move_in_queue(&mut self, id: EpisodeId, dir: isize) {
-        if let Some(i) = self.queue.iter().position(|k| *k == id)
-            && let Some(j) = i.checked_add_signed(dir)
-            && j < self.queue.len()
-        {
-            self.queue.swap(i, j);
-            self.persist();
-        }
-    }
     pub fn clear_queue(&mut self) {
-        let active = self.id();
-        self.queue.retain(|id| Some(*id) == active);
+        let current = self.id();
+        self.queue = current
+            .into_iter()
+            .chain(self.queue[self.manual..].iter().copied())
+            .collect();
+        self.manual = usize::from(current.is_some());
+        let live: std::collections::HashSet<_> = self.queue.iter().copied().collect();
+        self.original.retain(|id| live.contains(id));
         self.persist();
     }
     pub fn enqueue(&mut self, id: EpisodeId) {
-        if self.id() != Some(id) {
-            self.queue.retain(|track| *track != id);
-            self.queue.push(id);
-            self.persist();
+        if self.id() == Some(id) {
+            return;
         }
+        self.detach_item(id);
+        self.queue.insert(self.manual, id);
+        self.manual += 1;
+        self.persist();
     }
     pub fn remove(&mut self, id: EpisodeId) {
         if self.id() == Some(id) {
             self.step(1, false);
         }
-        self.queue.retain(|k| *k != id);
+        self.detach_item(id);
         self.persist();
     }
     pub fn step(&mut self, dir: isize, ended: bool) {
+        if self.send(if dir > 0 { "next" } else { "previous" }, 0, None) {
+            return;
+        }
+        if self.repeat == 2
+            && ended
+            && let Some(id) = self.id()
+        {
+            self.stop(true);
+            self.start_at(id, Some(0));
+            return;
+        }
         let index = self
             .id()
             .and_then(|id| self.queue.iter().position(|k| *k == id));
         let mut next = index.map_or(0, |v| v as isize + dir);
         self.stop(ended);
         for _ in 0..self.queue.len() {
-            if self.repeat && ended {
+            if self.repeat == 1 {
                 next = next.rem_euclid(self.queue.len() as isize);
             }
             let Some(&id) = self.queue.get(next as usize) else {
@@ -410,6 +630,9 @@ impl Player {
         }
     }
     pub fn toggle(&mut self) {
+        if self.send(if self.view.paused { "play" } else { "pause" }, 0, None) {
+            return;
+        }
         if self.view.error
             && let Some(id) = self.id()
         {
@@ -446,6 +669,9 @@ impl Player {
     }
 
     pub fn seek(&mut self, pos: u64) {
+        if self.send("seek", pos, None) {
+            return;
+        }
         if let Some(state) = &self.active {
             let mut s = state.lock().unwrap();
             s.seek = Some(pos);

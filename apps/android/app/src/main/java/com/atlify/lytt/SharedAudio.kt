@@ -37,8 +37,6 @@ data class AudioCopy(
 
 internal data class BackupSource(val id: String, val backedUp: Boolean, val size: Long)
 
-internal data class PeerPlayer(val id: String, val position: Long, val playing: Boolean, val offered: Boolean)
-
 internal object SharedAudio {
     val myStorage = MutableStateFlow<DevicePlan?>(null)
     val computerStorage = MutableStateFlow<DevicePlan?>(null)
@@ -73,61 +71,7 @@ internal object SharedAudio {
         }
     }
 
-    val peer = MutableStateFlow<PeerPlayer?>(null)
-    val takingOver = MutableStateFlow(false)
-    val handedOff = MutableStateFlow<String?>(null)
     fun idOf(track: Track) = track.copyInfo?.id ?: sources.value[track.path]?.id
-
-    // Called on the main thread so the sampled MediaPlayer position and the
-    // track that owns it cannot change between sampling and a requested pause.
-    fun publishPlayer(n: LyttNode) {
-        val state = PlaybackController.state.value
-        val id = state.currentTrack?.let(::idOf).orEmpty()
-        val position = if (state.isPlaying) PlaybackController.currentPositionMs() else state.positionMs
-        val claimed = n.publishPlayback(id, position, state.durationMs, state.isPlaying)
-        if (claimed) {
-            handedOff.value = id
-            if (state.isPlaying) PlaybackController.togglePlayPause()
-        } else if (state.isPlaying || id != handedOff.value) {
-            handedOff.value = null
-        }
-    }
-
-    private fun remote(context: Context, claim: String): PeerPlayer? = useNode(context) { n ->
-        val raw = n.peerPlayback(claim)
-        if (raw == "null") null else JSONObject(raw).let {
-            PeerPlayer(it.getString("id"), it.getLong("position_ms"), it.getBoolean("playing"), it.getBoolean("offered"))
-        }
-    }
-
-    suspend fun pollPlayer(context: Context) {
-        val next = withContext(Dispatchers.IO) { runCatching { remote(context, "") }.getOrNull() }
-        if (!takingOver.value) peer.value = next
-    }
-
-    fun continueHere(context: Context, track: Track, id: String) {
-        val app = context.applicationContext
-        if (!takingOver.compareAndSet(false, true)) return
-        worker.launch {
-            try {
-                if (track.copyInfo != null && !File(track.path).isFile &&
-                    (!track.copyInfo.available || !AudioPolicy.canStream(app))) {
-                    notify(app, "Connect to Wi-Fi or download the track first.")
-                    return@launch
-                }
-                val current = remote(app, id) ?: error("Track changed")
-                withContext(Dispatchers.Main) {
-                    handedOff.value = null
-                    peer.value = null
-                    PlaybackController.continueHere(app, track, current.position)
-                }
-            } catch (_: Exception) {
-                notify(app, "Couldn’t continue. Check your computer and try again.")
-            } finally {
-                takingOver.value = false
-            }
-        }
-    }
 
     private val worker = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val catalogLock = Mutex()
@@ -172,7 +116,7 @@ internal object SharedAudio {
             if (retired.remove(n)) n.close()
         }
     }
-    private inline fun <T> useNode(context: Context, run: (LyttNode) -> T): T {
+    internal fun <T> useNode(context: Context, run: (LyttNode) -> T): T {
         val n = acquire(context)
         return try { run(n) } finally { release(n) }
     }

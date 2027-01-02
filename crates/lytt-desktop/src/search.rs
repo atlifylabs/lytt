@@ -3,7 +3,6 @@
 use crate::{
     app::{Lytt, Selection},
     icons::{LyttIcon as I, icon},
-    keys::COMMAND,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, WindowExt as _,
@@ -154,47 +153,6 @@ fn original_range(text: &str, range: Range<usize>) -> Range<usize> {
     start..text.len()
 }
 
-fn ranges(text: &str, terms: &[String]) -> Vec<Range<usize>> {
-    if terms.is_empty() {
-        return vec![];
-    }
-    let lower = fold(text);
-    let mut matches: Vec<_> = terms
-        .iter()
-        .filter(|s| !s.is_empty())
-        .flat_map(|word| {
-            lower
-                .match_indices(word)
-                .map(|(i, s)| original_range(text, i..i + s.len()))
-        })
-        .collect();
-    matches.sort_unstable_by_key(|r| r.start);
-    let mut merged: Vec<Range<usize>> = vec![];
-    for span in matches {
-        if let Some(last) = merged.last_mut()
-            && span.start <= last.end
-        {
-            last.end = last.end.max(span.end);
-        } else {
-            merged.push(span);
-        }
-    }
-    merged
-}
-
-fn highlight(text: String, words: &[String], foreground: Hsla, background: Hsla) -> AnyElement {
-    let spans = ranges(&text, words);
-    let style = HighlightStyle {
-        color: Some(foreground),
-        background_color: Some(background),
-        font_weight: Some(FontWeight::SEMIBOLD),
-        ..Default::default()
-    };
-    StyledText::new(text)
-        .with_highlights(spans.into_iter().map(|range| (range, style)))
-        .into_any_element()
-}
-
 #[derive(Default)]
 pub(crate) struct Finder {
     entries: Vec<Entry>,
@@ -227,34 +185,24 @@ impl Finder {
 }
 
 impl Lytt {
-    pub(crate) fn search_trigger(&self, cx: &Context<Self>) -> AnyElement {
-        let t = cx.theme();
-        h_flex()
-            .id("library-search")
-            .w(px(226.))
-            .h(px(26.))
-            .mx_1()
-            .gap_2()
-            .px_2()
-            .cursor_pointer()
-            .rounded(px(7.))
-            .border_1()
-            .border_color(t.border)
-            .bg(t.popover)
-            .hover(|s| s.bg(t.list_hover))
-            .text_xs()
-            .text_color(t.muted_foreground)
-            .child(icon(I::Search).size_3p5())
-            .child(div().flex_1().child("Search library…"))
-            .child(
-                div()
-                    .rounded(px(4.))
-                    .px_1()
-                    .bg(t.muted)
-                    .child(format!("{COMMAND}K")),
-            )
-            .on_click(cx.listener(|this, _, w, cx| this.find_track(w, cx)))
-            .into_any_element()
+    pub(crate) fn search_trigger(&self, width: f32, cx: &Context<Self>) -> AnyElement {
+        let p = atlify_gpui::AtlifyPalette::for_mode(cx.theme().is_dark());
+        let key = if cfg!(target_os = "macos") {
+            "⌘K"
+        } else {
+            "Ctrl+K"
+        };
+        atlify_gpui::search::trigger(
+            p,
+            width / 2.,
+            34.,
+            atlify_gpui::search::width(width),
+            1.,
+            "Search library…",
+            key,
+        )
+        .on_click(cx.listener(|this, _, w, cx| this.find_track(w, cx)))
+        .into_any_element()
     }
 
     pub(crate) fn find_track(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -488,7 +436,10 @@ impl Lytt {
         let item = f.item(index)?;
         let target = item.target;
         let t = cx.theme();
-        let bg = t.link.opacity(if t.is_dark() { 0.34 } else { 0.19 });
+        use atlify_gpui::search::{highlighted_inline_text, match_style};
+        let p = atlify_gpui::AtlifyPalette::for_mode(t.is_dark());
+        let query = f.terms.join(" ");
+        let style = match_style(p);
         let subtitle = item.subtitle(&f.terms);
         Some(
             h_flex()
@@ -498,9 +449,7 @@ impl Lytt {
                 .px_4()
                 .gap_3()
                 .cursor_pointer()
-                .when(index == f.selected, |r| {
-                    r.bg(t.link.opacity(if t.is_dark() { 0.16 } else { 0.08 }))
-                })
+                .when(index == f.selected, |r| r.bg(p.bg_surface_selected))
                 .hover(|s| s.bg(t.list_hover))
                 .child(icon(item.symbol).size_4().text_color(t.muted_foreground))
                 .child(
@@ -508,11 +457,10 @@ impl Lytt {
                         .min_w_0()
                         .flex_1()
                         .gap_0p5()
-                        .child(div().truncate().text_sm().child(highlight(
+                        .child(div().truncate().text_sm().child(highlighted_inline_text(
                             item.title.clone(),
-                            &f.terms,
-                            t.foreground,
-                            bg,
+                            &query,
+                            style,
                         )))
                         .when(!subtitle.is_empty(), |row| {
                             row.child(
@@ -520,7 +468,7 @@ impl Lytt {
                                     .truncate()
                                     .text_xs()
                                     .text_color(t.muted_foreground)
-                                    .child(highlight(subtitle, &f.terms, t.foreground, bg)),
+                                    .child(highlighted_inline_text(subtitle, &query, style)),
                             )
                         }),
                 )
@@ -541,7 +489,7 @@ impl Lytt {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, Finder, I, Target, ranges};
+    use super::{Entry, Finder, I, Target};
     fn doc(title: &str, by: &str, description: &str) -> Entry {
         Entry::new(
             Target::Track(1),
@@ -575,7 +523,10 @@ mod tests {
     fn highlights_overlaps_and_expanding_lowercase_without_splitting_utf8() {
         let text = "Ås İSTANBUL · Ås";
         let words = ["å", "ås", "i", "stan", "tanbul"].map(String::from);
-        let hits: Vec<_> = ranges(text, &words).into_iter().map(|r| &text[r]).collect();
+        let hits: Vec<_> = atlify_gpui::search::find_multi_token_ranges(text, &words.join(" "))
+            .into_iter()
+            .map(|r| &text[r])
+            .collect();
         assert_eq!(hits, ["Ås", "İSTANBUL", "Ås"]);
     }
 }

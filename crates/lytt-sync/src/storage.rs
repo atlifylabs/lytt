@@ -5,7 +5,24 @@ use anyhow::ensure;
 use rusqlite::{Connection as Db, params};
 use std::collections::HashSet;
 
-pub const LIMITS: [u32; 7] = [256, 512, 1024, 2048, 4096, 8192, 16384];
+// Keep the original MiB wire field and existing quotas. New choices store a
+// rounded MiB key and consistently enforce the exact decimal byte count.
+const OLD_LIMITS: [u32; 7] = [256, 512, 1024, 2048, 4096, 8192, 16384];
+pub const LIMIT_MB: [u32; 15] = [
+    250, 500, 1000, 2000, 3000, 4000, 5000, 6000, 8000, 10000, 15000, 20000, 30000, 50000, 100000,
+];
+pub fn quota_key(mb: u32) -> u32 {
+    (u64::from(mb) * 1_000_000 / MIB) as u32
+}
+fn valid_limit(key: u32) -> bool {
+    OLD_LIMITS.contains(&key) || LIMIT_MB.iter().any(|mb| quota_key(*mb) == key)
+}
+pub fn quota_bytes(key: u32) -> u64 {
+    LIMIT_MB
+        .iter()
+        .find(|mb| quota_key(**mb) == key)
+        .map_or(u64::from(key) * MIB, |mb| u64::from(*mb) * 1_000_000)
+}
 const MIB: u64 = 1024 * 1024;
 impl LyttSyncNode {
     fn plans(&self) -> Result<Db> {
@@ -27,9 +44,9 @@ impl LyttSyncNode {
     pub fn storage_plan(&self, previous_backup: bool) -> Result<StoragePlan> {
         let db = self.plans()?;
         let limit = if self.inner.storage_root.is_some() {
-            1024
+            quota_key(1000)
         } else {
-            4096
+            quota_key(4000)
         };
         db.execute(
             "INSERT OR IGNORE INTO plan VALUES(1,1,0,?1,?2,NULL)",
@@ -78,7 +95,7 @@ impl LyttSyncNode {
         self.write_plan(p, None)
     }
     fn write_plan(&self, p: &StoragePlan, remote: Option<&str>) -> Result<StoragePlan> {
-        ensure!(LIMITS.contains(&p.limit_mib));
+        ensure!(valid_limit(p.limit_mib));
         let mut db = self.plans()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let old = self.read_plan(&tx, remote)?;
@@ -129,7 +146,11 @@ impl LyttSyncNode {
         Ok(q.query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
-    async fn control(&self, target: Option<&str>, req: WireRequest) -> Result<WireResponse> {
+    pub(super) async fn control(
+        &self,
+        target: Option<&str>,
+        req: WireRequest,
+    ) -> Result<WireResponse> {
         let (id, conn) = self.active_connection().await?;
         ensure!(target.is_none_or(|device| device == id), "Player changed");
         ensure!(self.status().active_peer_id.as_ref() == Some(&id) && self.inner.is_paired(&id));
@@ -146,8 +167,7 @@ impl LyttSyncNode {
             bail!("Storage unavailable")
         };
         ensure!(
-            self.status().active_peer_id.as_ref() == Some(&p.device)
-                && LIMITS.contains(&p.limit_mib)
+            self.status().active_peer_id.as_ref() == Some(&p.device) && valid_limit(p.limit_mib)
         );
         Ok(p)
     }
@@ -169,7 +189,7 @@ impl LyttSyncNode {
 }
 
 pub fn fits(limit_mib: u32, used: u64, size: u64) -> bool {
-    size > 0 && size <= (u64::from(limit_mib) * MIB).saturating_sub(used)
+    size > 0 && size <= quota_bytes(limit_mib).saturating_sub(used)
 }
 
 pub(super) fn request(
@@ -211,6 +231,21 @@ pub(super) fn request(
         _ => bail!("unsupported request"),
     }
 }
+#[test]
+fn decimal_limits_are_exact_and_existing_limits_are_preserved() {
+    for mb in LIMIT_MB {
+        let bytes = u64::from(mb) * 1_000_000;
+        let key = quota_key(mb);
+        assert!(!OLD_LIMITS.contains(&key));
+        assert!(valid_limit(key));
+        assert!(fits(key, bytes - 1, 1));
+        assert!(!fits(key, bytes - 1, 2));
+    }
+    for old in OLD_LIMITS {
+        assert_eq!(quota_bytes(old), u64::from(old) * MIB);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

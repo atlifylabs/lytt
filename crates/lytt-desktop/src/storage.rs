@@ -7,14 +7,17 @@ use crate::{
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
+    button::Button,
+    menu::{DropdownMenu, PopupMenuItem},
     notification::{Notification, NotificationType},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use lytt_sync::{StoragePlan, storage::LIMITS};
+use lytt_sync::{
+    StoragePlan,
+    storage::{LIMIT_MB, quota_bytes, quota_key},
+};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -305,30 +308,34 @@ impl Lytt {
                         .child(hint),
                 );
             }
-            let i = LIMITS
-                .iter()
-                .position(|m| *m == plan.limit_mib)
-                .unwrap_or(0);
-            let step = |name, picture, dir: isize, hint| {
-                let old = plan.clone();
-                let next = i
-                    .checked_add_signed(dir)
-                    .and_then(|k| LIMITS.get(k))
-                    .copied();
-                Button::new((name, usize::from(remote)))
-                    .ghost()
-                    .small()
-                    .icon(icon(picture))
-                    .tooltip(hint)
-                    .disabled(locked || next.is_none())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(mib) = next {
-                            let mut changed = old.clone();
-                            changed.limit_mib = mib;
-                            this.change_plan(remote, &old, changed, window, cx);
-                        }
-                    }))
-            };
+            let old = plan.clone();
+            let weak = cx.weak_entity();
+            let choose = Button::new(("limit", usize::from(remote)))
+                .small()
+                .w(px(118.))
+                .label(limit(plan.limit_mib))
+                .icon(icon(I::Down))
+                .disabled(locked)
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                    menu = menu.max_h(px(320.)).scrollable(true);
+                    for mb in LIMIT_MB {
+                        let key = quota_key(mb);
+                        let old = old.clone();
+                        let weak = weak.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(limit(key))
+                                .checked(old.limit_mib == key)
+                                .on_click(move |_, w, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        let mut next = old.clone();
+                                        next.limit_mib = key;
+                                        this.change_plan(remote, &old, next, w, cx);
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                });
             group = group
                 .child(row(
                     "Download automatically",
@@ -348,21 +355,7 @@ impl Lytt {
                     } else {
                         "Counts local library files. Lowering it keeps existing files."
                     },
-                    h_flex()
-                        .gap_2()
-                        .map(|controls| {
-                            if remote && !plan.manageable {
-                                controls.child(div().text_sm().child(limit(plan.limit_mib)))
-                            } else {
-                                controls
-                                    .child(step("less", I::Minus, -1, "Decrease limit"))
-                                    .child(
-                                        div().w(px(68.)).text_center().child(limit(plan.limit_mib)),
-                                    )
-                                    .child(step("more", I::Plus, 1, "Increase limit"))
-                            }
-                        })
-                        .into_any_element(),
+                    choose.into_any_element(),
                     false,
                     cx,
                 ))
@@ -390,10 +383,13 @@ impl Lytt {
         panel.into_any_element()
     }
 }
-fn limit(mib: u32) -> String {
-    if mib < 1024 {
-        format!("{mib} MiB")
+fn limit(key: u32) -> String {
+    let bytes = quota_bytes(key);
+    if bytes < 1_000_000_000 {
+        format!("{} MB", bytes / 1_000_000)
+    } else if bytes.is_multiple_of(1_000_000_000) {
+        format!("{} GB", bytes / 1_000_000_000)
     } else {
-        format!("{} GiB", mib / 1024)
+        format!("{:.2} GB", bytes as f64 / 1e9)
     }
 }

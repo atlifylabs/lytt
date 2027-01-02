@@ -56,18 +56,22 @@ impl Lytt {
                  glyph: I,
                  op: fn(&mut Lytt, Episode, &mut Window, &mut Context<Lytt>)| {
                     let weak = weak.clone();
-                    PopupMenuItem::new(name)
-                        .icon(icon(glyph))
-                        .on_click(move |_, window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                if let Some(track) = this.engine.episode(id) {
-                                    // A dialog must restore focus to the player, never the dismissed popup.
-                                    this.focus.focus(window, cx);
-                                    op(this, track, window, cx);
-                                    cx.notify();
-                                }
-                            });
-                        })
+                    let item = PopupMenuItem::new(name);
+                    let item = if matches!(glyph, I::Plus | I::Minus) {
+                        item
+                    } else {
+                        item.icon(icon(glyph))
+                    };
+                    item.on_click(move |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            if let Some(track) = this.engine.episode(id) {
+                                // A dialog must restore focus to the player, never the dismissed popup.
+                                this.focus.focus(window, cx);
+                                op(this, track, window, cx);
+                                cx.notify();
+                            }
+                        });
+                    })
                 };
             let mut menu = menu.min_w(px(222.)).max_h(px(385.)).scrollable(true);
             let library = e.local_path.is_some()
@@ -87,6 +91,9 @@ impl Lytt {
                         .set_liked(e.id, !e.library.liked)
                         .is_ok()
                     {
+                        if let Some(key) = &e.library.audio_id {
+                            let _ = this.sync_node.like(key, !e.library.liked);
+                        }
                         this.panel.invalidate(Some(e.id));
                         this.reload_episodes();
                     }
@@ -109,27 +116,10 @@ impl Lytt {
                         );
                 }
             }
-            if let Some(i) = this.player.queue.iter().position(|track| *track == id) {
-                if queue {
-                    menu = menu
-                        .item(
-                            action("Move up", I::Up, |this, e, _, _| {
-                                this.player.move_in_queue(e.id, -1)
-                            })
-                            .disabled(i == 0),
-                        )
-                        .item(
-                            action("Move down", I::Down, |this, e, _, _| {
-                                this.player.move_in_queue(e.id, 1)
-                            })
-                            .disabled(i + 1 == this.player.queue.len()),
-                        );
-                }
-                if !current {
-                    menu = menu.item(action("Remove from queue", I::Minus, |this, e, _, _| {
-                        this.player.remove(e.id)
-                    }));
-                }
+            if !current && this.player.queue.contains(&id) {
+                menu = menu.item(action("Remove from queue", I::Minus, |this, e, _, _| {
+                    this.player.remove(e.id)
+                }));
             }
             if library {
                 menu = menu.separator();

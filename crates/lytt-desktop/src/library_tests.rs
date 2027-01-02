@@ -324,7 +324,13 @@ fn import_backup_stream_keep_and_reopen_offline() -> Result<()> {
             listened: false,
         }
     )]))?);
-    assert_eq!(b.episode(row.id)?.unwrap().resume_ms(), 5067);
+    let music = b.episode(row.id)?.unwrap();
+    assert_eq!(music.library.phone_position_ms, 5067);
+    assert_eq!(
+        music.resume_ms(),
+        0,
+        "a music checkpoint must not resume a fresh play"
+    );
     let mut recording = from_home(&dest, rt.clone(), &b.manifest(row.id)?.unwrap())?;
     recording.input.seek(SeekFrom::End(-1))?;
     let mut value = [0];
@@ -340,12 +346,13 @@ fn import_backup_stream_keep_and_reopen_offline() -> Result<()> {
         .find(|t| t.title == "Quiet")
         .unwrap();
     assert!(e.library.pinned && e.library.liked);
-    assert_eq!(e.resume_ms(), 3500);
+    assert_eq!(e.library.position_ms, 3500);
+    assert_eq!(e.resume_ms(), 0);
     let local = e.local_path.as_ref().unwrap();
     assert_eq!(std::fs::read(local)?, wav);
     let mut offline = Decoder::try_from(std::fs::File::open(local)?)?;
     offline
-        .try_seek(Duration::from_millis(e.resume_ms()))
+        .try_seek(Duration::from_millis(e.library.position_ms))
         .expect("seek in silent WAV fixture");
     assert_eq!(offline.next(), Some(0.0));
     assert_eq!(std::fs::read(original)?, wav);

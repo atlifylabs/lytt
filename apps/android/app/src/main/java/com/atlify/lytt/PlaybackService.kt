@@ -55,7 +55,18 @@ object PlaybackController {
     internal var pendingStart: (() -> Unit)? = null
 
     internal fun updateState(transform: (PlaybackState) -> PlaybackState) {
-        _state.value = transform(_state.value)
+        val previous = _state.value
+        _state.value = transform(previous)
+        PlaybackLink.changed(previous, _state.value)
+    }
+
+    internal fun applyShared(state: PlaybackState) { _state.value = state }
+
+    internal fun releaseOutput() {
+        service?.releaseOutput()
+        val state = _state.value
+        applyShared(state.copy(queueState = state.queueState.copy(userQueueIndex = -1),
+            isPlaying = false, positionMs = 0L, durationMs = 0L))
     }
 
     private fun runOrStartService(context: Context, action: (PlaybackService) -> Unit) {
@@ -71,36 +82,66 @@ object PlaybackController {
     fun playContext(context: Context, contextName: String, tracks: List<Track>, startIndex: Int) {
         if (tracks.isEmpty()) return
         val idx = startIndex.coerceIn(0, tracks.lastIndex)
+        PlaybackLink.remote.value?.let {
+            PlaybackLink.select(QueueLogic.startContext(it.queueState, contextName, tracks, idx, it.shuffle))
+            return
+        }
         runOrStartService(context) { it.playContext(contextName, tracks, idx) }
     }
 
-    internal fun continueHere(context: Context, track: Track, position: Long) {
-        runOrStartService(context) { it.playContext("From computer", listOf(track), 0, position) }
+    internal fun playShared(context: Context, state: PlaybackState, position: Long) {
+        runOrStartService(context) { it.playShared(state, position) }
     }
 
     fun playNext(context: Context, track: Track) {
+        if (PlaybackLink.edit { it.copy(queueState = QueueLogic.playNext(it.queueState, track).first) }) return
         runOrStartService(context) { it.playNextTrack(track) }
     }
 
     fun addToQueue(context: Context, track: Track) {
+        if (PlaybackLink.edit { it.copy(queueState = QueueLogic.enqueue(it.queueState, track).first) }) return
         runOrStartService(context) { it.enqueueTrack(track) }
     }
 
-    fun togglePlayPause() { service?.togglePlayPause() }
-    fun next() { service?.skipNext() }
-    fun previous() { service?.skipPrevious() }
-    fun seekBy(deltaMs: Long) { service?.seekBy(deltaMs) }
-    fun seekTo(posMs: Long) { service?.seekTo(posMs) }
-    fun restartTrack() { service?.restartTrack() }
-    fun cycleRepeatMode() { service?.cycleRepeatMode() }
-    fun toggleShuffle() { service?.toggleShuffle() }
+    fun togglePlayPause() {
+        if (!PlaybackLink.send(if (PlaybackLink.remote.value?.isPlaying == true) "pause" else "play")) service?.togglePlayPause()
+    }
+    fun next() { if (!PlaybackLink.send("next")) service?.skipNext() }
+    fun previous() { if (!PlaybackLink.send("previous")) service?.skipPrevious() }
+    fun seekBy(deltaMs: Long) {
+        val peer = PlaybackLink.remote.value
+        if (peer != null) seekTo((peer.positionMs + deltaMs).coerceIn(0L, peer.durationMs))
+        else service?.seekBy(deltaMs)
+    }
+    fun seekTo(posMs: Long) {
+        if (PlaybackLink.remote.value != null) PlaybackLink.seek(posMs) else service?.seekTo(posMs)
+    }
+    fun restartTrack() { if (!PlaybackLink.send("seek", 0)) service?.restartTrack() }
+    fun cycleRepeatMode() {
+        if (!PlaybackLink.edit { it.copy(repeatMode = it.repeatMode.next()) }) service?.cycleRepeatMode()
+    }
+    fun toggleShuffle() {
+        if (!PlaybackLink.edit { it.copy(shuffle = !it.shuffle, queueState = QueueLogic.setShuffle(it.queueState, !it.shuffle)) }) service?.toggleShuffle()
+    }
     fun cycleSpeed() { service?.cycleSpeed() }
-    fun jumpToUserQueue(index: Int) { service?.jumpToUserQueue(index) }
-    fun jumpToUpcomingContext(offset: Int) { service?.jumpToUpcomingContext(offset) }
+    fun jumpToUserQueue(index: Int) {
+        val peer = PlaybackLink.remote.value
+        if (peer != null) QueueLogic.jumpToUserQueue(peer.queueState, index)?.let(PlaybackLink::select)
+        else service?.jumpToUserQueue(index)
+    }
+    fun jumpToUpcomingContext(offset: Int) {
+        val peer = PlaybackLink.remote.value
+        if (peer != null) QueueLogic.jumpToUpcomingContext(peer.queueState, offset)?.let(PlaybackLink::select)
+        else service?.jumpToUpcomingContext(offset)
+    }
     fun moveUserQueueItem(from: Int, to: Int) {
+        if (PlaybackLink.edit { it.copy(queueState = QueueLogic.moveUserQueueItem(it.queueState, from, to)) }) return
         updateState { it.copy(queueState = QueueLogic.moveUserQueueItem(it.queueState, from, to)) }
     }
     fun removeUserQueueItem(index: Int) {
+        if (PlaybackLink.edit { st ->
+            if (st.userQueueIndex == index) st else st.copy(queueState = QueueLogic.removeUserQueueItem(st.queueState, index, st.repeatMode).first)
+        }) return
         service?.removeUserQueueItem(index) ?: updateState { st ->
             val (next, removedCurrent) = QueueLogic.removeUserQueueItem(st.queueState, index, st.repeatMode)
             st.copy(
@@ -112,14 +153,11 @@ object PlaybackController {
         }
     }
     fun clearUserQueue() {
-        service?.clearUserQueue() ?: updateState {
-            it.copy(
-                queueState = QueueLogic.clearUserQueue(it.queueState),
-                isPlaying = false,
-                positionMs = 0L,
-                durationMs = 0L,
-            )
+        val clear: (PlaybackState) -> PlaybackState = { st ->
+            st.copy(queueState = st.queueState.copy(userQueue = listOfNotNull(st.currentTrack),
+                userQueueIndex = if (st.currentTrack == null) -1 else 0, history = emptyList()))
         }
+        if (!PlaybackLink.edit(clear)) updateState(clear)
     }
     fun onTrackDeleted(path: String) {
         service?.onTrackDeleted(path) ?: updateState { st ->
@@ -132,7 +170,7 @@ object PlaybackController {
             )
         }
     }
-    fun currentPositionMs(): Long = service?.currentPositionMs() ?: _state.value.positionMs
+    fun currentPositionMs(): Long = PlaybackLink.remote.value?.positionMs ?: service?.currentPositionMs() ?: _state.value.positionMs
 
     fun refreshTrackMetadata(updatedByPath: Map<String, Track>) {
         updateState { st ->
@@ -363,21 +401,23 @@ class PlaybackService : Service() {
         )
     }
 
-    fun clearUserQueue() {
+    fun releaseOutput() {
         saveCurrentPosition()
         stopPositionSaver()
         unregisterNoisy()
         releasePlayer()
-        PlaybackController.updateState {
-            it.copy(
-                queueState = QueueLogic.clearUserQueue(it.queueState),
-                isPlaying = false,
-                positionMs = 0L,
-                durationMs = 0L,
-            )
-        }
-        updateSessionState()
-        updateNotification()
+        abandonAudioFocus()
+        mediaSession.isActive = false
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    fun playShared(state: PlaybackState, position: Long?) {
+        val track = state.currentTrack ?: return
+        saveCurrentPosition()
+        mediaSession.isActive = true
+        PlaybackController.applyShared(state.copy(isPlaying = false))
+        loadAndStart(track, resumeSaved = position == null, handoff = position)
     }
 
     private fun applyAfterCurrentRemoved(nextQueue: PlaybackQueueState, shouldAutoPlay: Boolean) {

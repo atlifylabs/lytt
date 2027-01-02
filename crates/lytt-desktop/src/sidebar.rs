@@ -164,7 +164,6 @@ impl Lytt {
                                 cx.notify();
                             })),
                     )
-                    .child(self.search_trigger(cx))
                     .child(
                         Button::new("settings")
                             .ghost()

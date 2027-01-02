@@ -1,5 +1,7 @@
 package com.atlify.lytt
 
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -13,6 +15,12 @@ import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.collectAsState
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -127,7 +135,7 @@ fun MiniPlayerBar(
                     overflow = TextOverflow.Ellipsis,
                 )
                 TextMMD(
-                    track.subtitleLabel,
+                    if (PlaybackLink.remote.value != null) "Computer · ${track.subtitleLabel}" else track.subtitleLabel,
                     style = MaterialTheme.typography.labelSmall,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -176,6 +184,9 @@ fun NowPlayingScreen(
     onDelete: (Track) -> Unit,
 ) {
     val track = playback.currentTrack ?: return
+    val remote by PlaybackLink.remote.collectAsState()
+    val transferring by PlaybackLink.transferring.collectAsState()
+    val likes by PlaybackLink.likes.collectAsState()
     val resumed = LocalResumed.current
     var tick by remember { mutableIntStateOf(0) }
     // Only tick while visible in the foreground and actively playing.
@@ -206,13 +217,21 @@ fun NowPlayingScreen(
     ) {
         AppBar(
             title = when {
+                remote != null -> "Now Playing"
                 track.isPodcast -> track.showName
                 track.isAudiobook -> track.bookTitle
                 else -> "Now Playing"
             },
             onBack = onBack,
             actions = {
-                if (track.copyInfo == null) IconButton(onClick = { onDelete(track) }) {
+                PlaybackLink.key(track).let { key ->
+                    val liked = key in likes
+                    IconButton(onClick = { PlaybackLink.like(track) }) {
+                        Icon(if (liked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                            if (liked) "Remove from Liked" else "Like", tint = LocalEinkPalette.current.ink)
+                    }
+                }
+                if (track.copyInfo == null && remote == null) IconButton(onClick = { onDelete(track) }) {
                     Icon(Icons.Filled.Delete, "Delete", tint = LocalEinkPalette.current.ink)
                 }
                 IconButton(onClick = onOpenQueue) {
@@ -221,29 +240,25 @@ fun NowPlayingScreen(
             },
         )
 
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 24.dp),
-            verticalArrangement = Arrangement.SpaceBetween,
-        ) {
+        PlayerBody { compact ->
             // Track identity
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 8.dp)) {
                 TextMMD(
                     track.title,
-                    fontSize = 26.sp,
+                    fontSize = if (compact) 23.sp else 26.sp,
                     fontWeight = FontWeight.Bold,
-                    maxLines = 3,
+                    maxLines = if (compact) 2 else 3,
                     overflow = TextOverflow.Ellipsis,
                 )
                 TextMMD(
                     if (track.isPodcast) track.showName else track.artist,
                     style = MaterialTheme.typography.titleMedium,
-                    maxLines = 2,
+                    maxLines = if (compact) 1 else 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (track.copyInfo != null) {
+                if (remote != null) {
+                    TextMMD(if (playback.isPlaying) "Playing on computer" else "Paused on computer", style = MaterialTheme.typography.bodySmall)
+                } else if (track.copyInfo != null) {
                     AudioLocation(track.copyInfo)
                 } else if (track.isMusic && track.album.isNotBlank()) {
                     TextMMD(
@@ -279,7 +294,7 @@ fun NowPlayingScreen(
                     FixedDigits(LibraryLogic.formatDuration(duration), 15.sp)
                 }
 
-                Spacer(Modifier.height(28.dp))
+                Spacer(Modifier.height(if (compact) 8.dp else 28.dp))
 
                 // Main transport: optically even spacing across Prev, -10s, Play/Pause, +10s, Next
                 Row(
@@ -329,7 +344,7 @@ fun NowPlayingScreen(
                     }
                 }
 
-                Spacer(Modifier.height(28.dp))
+                Spacer(Modifier.height(if (compact) 8.dp else 28.dp))
 
                 // Uniform 56x48dp secondary tiles — zero layout shift when cycling speed or toggling states.
                 Row(
@@ -349,7 +364,11 @@ fun NowPlayingScreen(
                         active = playback.shuffle,
                         onClick = { PlaybackController.toggleShuffle() },
                     )
-                    Box(
+                    if (remote != null) {
+                        SecondaryButton(if (transferring) "Moving…" else "Play here", enabled = !transferring) {
+                            PlaybackLink.send("take")
+                        }
+                    } else Box(
                         modifier = Modifier
                             .width(ActionTileWidth)
                             .height(ActionTileHeight)
@@ -387,11 +406,29 @@ fun NowPlayingScreen(
                     )
                 }
                 if (track.copyInfo != null) {
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(if (compact) 8.dp else 12.dp))
                     OfflineButton(track, inPlayer = true, onRemove = { onRemoveDownload(track) })
                 }
             }
         }
+    }
+}
+
+/** Keep the last action reachable on short displays and at larger text sizes. */
+@Composable
+private fun ColumnScope.PlayerBody(content: @Composable ColumnScope.(Boolean) -> Unit) {
+    BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+        val viewport = maxHeight
+        val compact = viewport < 480.dp
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .heightIn(min = viewport)
+                .padding(horizontal = if (maxWidth < 390.dp) 12.dp else 24.dp,
+                    vertical = if (compact) 10.dp else 24.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) { content(compact) }
     }
 }
 

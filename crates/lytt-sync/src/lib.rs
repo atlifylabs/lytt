@@ -6,6 +6,7 @@
 pub mod audio;
 pub mod heim;
 pub mod library;
+pub mod listening;
 pub mod mobile;
 mod playback;
 pub mod storage;
@@ -259,6 +260,7 @@ struct LivePeer {
 
 struct NodeInner {
     playback: Mutex<playback::Live>,
+    listening: Mutex<listening::Room>,
     library: RwLock<library::Published>,
     remote_catalog: Mutex<Option<Arc<library::Snapshot>>>,
     data_dir: PathBuf,
@@ -519,6 +521,7 @@ impl LyttSyncNode {
         Ok(Self {
             inner: Arc::new(NodeInner {
                 playback: Default::default(),
+                listening: Mutex::new(listening::Room::open(&data_dir)?),
                 library: Default::default(),
                 remote_catalog: Default::default(),
                 data_dir,
@@ -1266,7 +1269,9 @@ async fn dispatch_request_async(
     req: WireRequest,
 ) -> WireResponse {
     match req {
-        WireRequest::Storage { .. }
+        WireRequest::PlayerControl(body) => listening::receive(&inner, &remote_id, body).await,
+        WireRequest::Listening { .. }
+        | WireRequest::Storage { .. }
         | WireRequest::RemoveDownload { .. }
         | WireRequest::ListFiles
         | WireRequest::PutFile { .. }
@@ -1364,6 +1369,8 @@ fn dispatch_request(
                         total_bytes: stats.total_bytes,
                     }
                 }
+                WireRequest::PlayerControl(_) => WireResponse::Error("Use live connection".into()),
+                WireRequest::Listening { known } => listening::snapshot(inner, remote_id, known),
                 WireRequest::Playback { claim } => {
                     if inner.snapshot_status().active_peer_id.as_deref() != Some(remote_id) {
                         return WireResponse::Error("player is no longer active".into());
@@ -1885,6 +1892,75 @@ mod tests {
             rt.block_on(phone.peer_playback(None))?,
             Some(playing.clone())
         );
+        {
+            use listening::{Control, EpisodeCard, Lineup};
+            let other = "b".repeat(64);
+            let mut queue = Lineup {
+                items: vec![id.clone(), other.clone()],
+                manual: 1,
+                name: "Music".into(),
+                original: vec![other.clone()],
+                repeat: 2,
+                shuffle: true,
+            };
+            desktop.edit_lineup(queue.clone())?;
+            desktop.like(id, true)?;
+            desktop.publish_episodes(vec![EpisodeCard {
+                id: other.clone(),
+                title: "Test episode".into(),
+                show: "A show".into(),
+                secs: 60,
+                published: 1,
+                status: "available".into(),
+            }]);
+            let first = rt.block_on(phone.listening(0))?;
+            assert_eq!(first.queue, Some(queue.clone()));
+            assert!(first.likes.unwrap()[id]);
+            assert_eq!(first.episodes.unwrap()[0].id, other);
+            assert_eq!(first.now, Some(playing.clone()));
+            let next = rt.block_on(phone.listening(first.revision))?;
+            assert!(next.queue.is_none() && next.likes.is_none() && next.episodes.is_none());
+            queue.manual = 2;
+            queue.shuffle = false;
+            queue.repeat = 0;
+            phone.edit_lineup(queue.clone())?;
+            phone.like(id, false)?;
+            desktop.like(&other, true)?;
+            let from_phone = rt.block_on(desktop.listening(0))?;
+            assert_eq!(from_phone.queue, Some(queue));
+            let merged = from_phone.likes.unwrap();
+            assert!(!merged[id] && merged[&other]);
+            assert_eq!(rt.block_on(phone.listening(0))?.likes.unwrap(), merged);
+            let mut command = Control {
+                kind: "seek".into(),
+                position: 2000,
+                token: first.token + 1,
+                ..Default::default()
+            };
+            assert!(
+                rt.block_on(phone.command(&first.peer, command.clone()))
+                    .is_err()
+            );
+            assert!(desktop.next_control().is_none());
+            command.token = first.token;
+            let reply = rt.block_on(async {
+                let sender = phone.command(&first.peer, command);
+                let receiver = async {
+                    for _ in 0..80 {
+                        if let Some((serial, action)) = desktop.next_control() {
+                            assert_eq!(action.position, 2000);
+                            assert!(desktop.next_control().is_none());
+                            desktop.complete_control(serial, true);
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    panic!("player never received the command");
+                };
+                tokio::join!(sender, receiver).0
+            })?;
+            assert_eq!(reply, Some(playing.clone()));
+        }
         assert!(rt.block_on(phone.peer_playback(Some("other"))).is_err());
         assert!(!desktop.publish_playback(Some(playing.clone())));
         assert_eq!(

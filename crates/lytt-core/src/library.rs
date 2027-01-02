@@ -44,6 +44,10 @@ pub fn staging(root: &Path) -> Result<NamedTempFile> {
 }
 
 impl Store {
+    /// Include followed episodes before download, even if the feed omitted dates.
+    pub fn podcast_cards(&self) -> Result<Vec<Episode>> {
+        self.query_episodes("WHERE f.kind='podcast' AND e.local_path IS NULL AND e.audio_id IS NULL AND e.device_path IS NULL ORDER BY COALESCE(e.published_at,e.created_at) DESC, e.id DESC LIMIT 1000",[])
+    }
     pub fn library(&self) -> Result<Vec<Episode>> {
         self.query_episodes(
             "WHERE e.local_path IS NOT NULL OR e.device_path IS NOT NULL OR e.audio_id IS NOT NULL
@@ -397,6 +401,14 @@ mod tests {
         db.detach_phone(ep.id)?;
         let ep = db.library()?.pop().unwrap();
         assert!(ep.library.pinned && ep.library.liked);
+        let mut test = ep.clone();
+        test.library.category = Some(0);
+        test.duration_secs = Some(60 * 60);
+        assert_eq!(test.resume_ms(), 0, "even long music starts at zero");
+        for kind in [1, 2] {
+            test.library.category = Some(kind);
+            assert_eq!(test.resume_ms(), 12345);
+        }
         assert_eq!(ep.resume_ms(), 12345);
         let local = ep.local_path.as_ref().unwrap();
         assert_eq!(fs::read(local)?, b"audio");
@@ -414,7 +426,7 @@ mod tests {
         assert_eq!(order(), before);
         let saved = db.episode(ep.id)?.unwrap();
         assert!(saved.local_path.is_none() && saved.library.stored && saved.library.liked);
-        assert_eq!(saved.resume_ms(), 12345);
+        assert_eq!(saved.resume_ms(), ep.resume_ms());
 
         let mut t = staging(dir.path())?;
         io::Write::write_all(&mut t, b"audio")?;

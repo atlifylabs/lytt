@@ -1,64 +1,218 @@
-//! The direct connection mirrors a track and a position. Playback always
-//! starts on the device where the listener chose to continue.
-use crate::{
-    app::Lytt,
-    icons::{LyttIcon, icon},
-};
+//! The selected output owns transport. Either player can edit the shared queue.
+use crate::app::Lytt;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::{Notification, NotificationType};
-use gpui_kit::component::progress::Progress;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use lytt_core::{Episode, EpisodeId};
-use lytt_sync::Playing;
+use lytt_sync::{
+    Playing,
+    listening::{Control, EpisodeCard, Snapshot},
+};
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(crate) struct Handoff {
-    phone: Option<(Playing, Episode)>,
-    capable: bool,
     reading: bool,
-    taking: bool,
-    offered: Option<EpisodeId>,
+    pub taking: bool,
     endpoint: Option<String>,
+    seen: u64,
+    last: Option<Instant>,
+    tick: Option<Instant>,
+}
+
+impl Handoff {
+    pub fn catalog_changed(&mut self) {
+        self.seen = 0;
+    }
+}
+fn episode_key(e: &Episode) -> String {
+    blake3::hash(format!("episode:{}:{}", e.id, e.guid).as_bytes())
+        .to_hex()
+        .to_string()
+}
+pub fn episode_card(e: Episode) -> EpisodeCard {
+    EpisodeCard {
+        id: episode_key(&e),
+        title: e.title.chars().take(192).collect(),
+        show: e.show.chars().take(128).collect(),
+        secs: e.duration_secs.unwrap_or(0),
+        published: e.published_at.unwrap_or(0),
+        status: e.state.as_str().into(),
+    }
 }
 
 impl Lytt {
-    fn current_digest(&self) -> Option<String> {
-        let track = self.player.current.as_ref()?;
-        track.library.audio_id.clone().or_else(|| {
-            self.episodes
-                .iter()
-                .find(|episode| episode.id == track.id)?
-                .library
-                .audio_id
-                .clone()
-        })
-    }
-
     fn publish_player(&mut self) {
-        if !self.player.view.paused || self.handoff.offered != self.player.id() {
-            self.handoff.offered = None;
-        }
         let view = &self.player.view;
         let local = self
-            .current_digest()
-            .filter(|_| !view.error && !view.buffering)
-            .map(|id| Playing {
-                id,
-                position_ms: view.pos,
-                duration_ms: view.total.max(view.pos),
-                playing: !view.paused,
-                offered: self.handoff.offered.is_some(),
+            .player
+            .current
+            .as_ref()
+            .filter(|_| self.player.remote.is_none() && !view.error && !view.buffering)
+            .and_then(|track| {
+                let id = track
+                    .library
+                    .audio_id
+                    .clone()
+                    .or_else(|| self.engine.episode(track.id)?.library.audio_id)?;
+                Some(Playing {
+                    id,
+                    position_ms: view.pos,
+                    duration_ms: view.total.max(view.pos),
+                    playing: !view.paused,
+                    offered: false,
+                })
             });
         if self.sync_node.publish_playback(local) {
-            self.handoff.offered = None;
             self.player.yield_to_phone();
         }
     }
+    fn receive_action(&mut self, cmd: Control) -> bool {
+        if cmd.kind == "episode" {
+            let Ok(items) = self.engine.library_store().podcast_cards() else {
+                return false;
+            };
+            if let Some(e) = items.into_iter().find(|e| {
+                episode_key(e) == cmd.id
+                    && matches!(
+                        e.state,
+                        lytt_core::EpisodeState::Available | lytt_core::EpisodeState::Failed
+                    )
+            }) {
+                self.engine.download(e.id);
+                return true;
+            }
+            return false;
+        }
+        if self.player.remote.is_some() || self.player.current.is_none() {
+            return false;
+        }
+        match cmd.kind.as_str() {
+            "take" => self.player.yield_to_phone(),
+            "pause" | "play" => {
+                if self.player.view.paused == (cmd.kind == "play") {
+                    self.player.toggle()
+                }
+            }
+            "seek" => self.player.seek(cmd.position),
+            "next" => self.player.step(1, false),
+            "previous" => self.player.step(-1, false),
+            "select" => {
+                let Ok(Some(track)) = self.engine.library_store().track_by_audio_id(&cmd.id) else {
+                    return false;
+                };
+                if self
+                    .player
+                    .catalog
+                    .availability(&track)
+                    .preferred()
+                    .is_none()
+                {
+                    return false;
+                }
+                if let Some(q) = cmd.queue {
+                    if self.sync_node.edit_lineup(q.clone()).is_err() {
+                        return false;
+                    }
+                    self.player.apply_lineup(&q);
+                }
+                self.player.start(track.id);
+            }
+            _ => return false,
+        }
+        true
+    }
 
-    pub(crate) fn update_players(&mut self, cx: &mut Context<Self>) {
+    fn update_library_state(&mut self, view: &Snapshot) {
+        // Ignore an in-flight reply if a local edit has already superseded it.
+        if self.sync_node.local_listening(view.revision).revision != view.revision {
+            return;
+        }
+        if let Some(q) = &view.queue {
+            self.player.apply_lineup(q);
+        }
+        if let Some(likes) = &view.likes {
+            let db = self.engine.library_store();
+            let mut changed = false;
+            if let Ok(items) = db.library() {
+                for track in items {
+                    let Some(key) = &track.library.audio_id else {
+                        continue;
+                    };
+                    match likes.get(key) {
+                        Some(&value) if value != track.library.liked => {
+                            if db.set_liked(track.id, value).is_ok() {
+                                changed = true;
+                            }
+                        }
+                        None if track.library.liked => {
+                            let _ = self.sync_node.like(key, true);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if changed {
+                self.panel.invalidate(None);
+                self.reload_episodes();
+            }
+        }
+        // Retry missing tracks on the next catalog event. Avoid reloading an
+        // entire library on each clock tick when a track is offline.
+        if !self.player.dirty {
+            self.handoff.seen = view.revision;
+        }
+    }
+    fn apply_player(&mut self, view: Snapshot) {
+        self.update_library_state(&view);
+        let Some(state) = view.now else {
+            self.player.disconnect();
+            return;
+        };
+        // When two independent sessions meet, prefer playing over paused and
+        // break ties on the computer. Both ends make the same decision.
+        if self.player.remote.is_none()
+            && self.player.current.is_some()
+            && !self.player.view.error
+            && (!self.player.view.paused || !state.playing)
+        {
+            return;
+        }
+        let track = self
+            .player
+            .current
+            .as_ref()
+            .filter(|t| t.library.audio_id.as_ref() == Some(&state.id))
+            .cloned()
+            .or_else(|| {
+                self.engine
+                    .library_store()
+                    .track_by_audio_id(&state.id)
+                    .ok()
+                    .flatten()
+            });
+        if let Some(track) = track {
+            self.player.mirror(view.peer, view.token, &state, track);
+        } else {
+            self.player.disconnect();
+        }
+    }
+
+    pub(crate) fn update_players(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .player
+            .failed_command
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            window.push_notification(
+                Notification::new()
+                    .message("Couldn’t control the phone. Check the connection and try again.")
+                    .with_type(NotificationType::Error),
+                cx,
+            );
+        }
         if self.handoff.endpoint != self.sync_status.active_peer_id {
+            self.player.disconnect();
             self.handoff = Handoff {
                 endpoint: self.sync_status.active_peer_id.clone(),
                 ..Default::default()
@@ -66,36 +220,40 @@ impl Lytt {
             self.sync_node.publish_playback(None);
             cx.notify();
         }
-        let Some(endpoint) = self.handoff.endpoint.clone() else {
-            return;
-        };
         self.publish_player();
-        if self.handoff.reading || self.handoff.taking {
+        if let Some((serial, cmd)) = self.sync_node.next_control() {
+            let ok = self.receive_action(cmd);
+            self.publish_player();
+            self.sync_node.complete_control(serial, ok);
+            cx.notify();
+        }
+        if self.handoff.reading
+            || self.handoff.taking
+            || self
+                .handoff
+                .tick
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(440))
+        {
             return;
         }
+        self.handoff.tick = Some(Instant::now());
+        self.player.flush();
+        let seen = self.handoff.seen;
+        let Some(endpoint) = self.handoff.endpoint.clone() else {
+            let view = self.sync_node.local_listening(seen);
+            if view.revision != seen {
+                self.update_library_state(&view);
+                cx.notify();
+            }
+            return;
+        };
         self.handoff.reading = true;
         let node = self.sync_node.clone();
         let rt = self.sync_rt.clone();
-        let engine = self.engine.clone();
         cx.spawn(async move |this, cx| {
-            let (capable, item) = cx
+            let result = cx
                 .background_executor()
-                .spawn(async move {
-                    let reply = rt.block_on(node.peer_playback(None));
-                    let item = reply
-                        .as_ref()
-                        .ok()
-                        .and_then(Option::as_ref)
-                        .and_then(|state| {
-                            let track = engine
-                                .library_store()
-                                .track_by_audio_id(&state.id)
-                                .ok()
-                                .flatten()?;
-                            Some((state.clone(), track))
-                        });
-                    (reply.is_ok(), item)
-                })
+                .spawn(async move { rt.block_on(node.listening(seen)) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.handoff.endpoint.as_ref() != Some(&endpoint) {
@@ -105,46 +263,70 @@ impl Lytt {
                 if this.handoff.taking {
                     return;
                 }
-                let changed = this.handoff.capable != capable
-                    || this.handoff.phone.as_ref().map(|v| &v.0) != item.as_ref().map(|v| &v.0);
-                this.handoff.capable = capable;
-                this.handoff.phone = item;
-                if changed {
-                    cx.notify();
+                match result {
+                    Ok(view) => {
+                        this.handoff.last = Some(Instant::now());
+                        this.apply_player(view);
+                    }
+                    Err(_)
+                        if this
+                            .handoff
+                            .last
+                            .is_none_or(|t| t.elapsed() > Duration::from_secs(5)) =>
+                    {
+                        this.player.disconnect()
+                    }
+                    Err(_) => return,
                 }
+                cx.notify();
             });
         })
         .detach();
     }
 
-    fn take_from_phone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.handoff.taking {
-            return;
-        }
-        let Some((state, track)) = &self.handoff.phone else {
+    pub(crate) fn take_from_phone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((endpoint, token)) = self.player.remote.clone() else {
             return;
         };
-        let id = track.id;
-        let digest = state.id.clone();
-        let endpoint = self.handoff.endpoint.clone();
+        let Some(track) = self.player.current.as_ref() else {
+            return;
+        };
+        if self.handoff.taking
+            || self
+                .player
+                .catalog
+                .availability(track)
+                .preferred()
+                .is_none()
+        {
+            return;
+        }
+        let id: EpisodeId = track.id;
         self.handoff.taking = true;
-        cx.notify();
         let node = self.sync_node.clone();
         let rt = self.sync_rt.clone();
+        let peer = endpoint.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let reply = cx
+            let result = cx
                 .background_executor()
-                .spawn(async move { rt.block_on(node.peer_playback(Some(&digest))) })
+                .spawn(async move {
+                    rt.block_on(node.command(
+                        &peer,
+                        Control {
+                            kind: "take".into(),
+                            token,
+                            ..Default::default()
+                        },
+                    ))
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.handoff.endpoint != endpoint {
+                if this.handoff.endpoint.as_ref() != Some(&endpoint) {
                     return;
                 }
                 this.handoff.taking = false;
-                this.handoff.phone = None;
-                if let Ok(Some(state)) = reply {
+                if let Ok(Some(state)) = result {
                     this.player.continue_at(id, state.position_ms);
-                    this.reload_episodes();
                 } else {
                     window.push_notification(
                         Notification::new()
@@ -157,112 +339,5 @@ impl Lytt {
             });
         })
         .detach();
-    }
-
-    pub(crate) fn offer_button(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        if !self.handoff.capable
-            || self.player.view.error
-            || self.player.view.buffering
-            || self.current_digest().is_none()
-        {
-            return None;
-        }
-        let offered = self.handoff.offered.is_some();
-        Some(
-            Button::new("offer-to-phone")
-                .xsmall()
-                .ghost()
-                .icon(icon(LyttIcon::Smartphone))
-                .label(if offered {
-                    "Open Lytt on phone"
-                } else {
-                    "Continue on phone"
-                })
-                .tooltip("Pause here and offer this position to the paired phone")
-                .disabled(offered)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if !this.player.view.paused {
-                        this.player.toggle();
-                    }
-                    this.handoff.offered = this.player.id();
-                    this.publish_player();
-                    cx.notify();
-                }))
-                .into_any_element(),
-        )
-    }
-
-    pub(crate) fn phone_player(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let (state, track) = self.handoff.phone.as_ref()?;
-        if self.player.current.is_some() && (!self.player.view.paused || !state.playing) {
-            return None;
-        }
-        let t = cx.theme();
-        let can_start = self
-            .player
-            .catalog
-            .availability(track)
-            .preferred()
-            .is_some();
-        let status = if state.playing {
-            "Playing on phone"
-        } else {
-            "Paused on phone"
-        };
-        let progress = state.position_ms as f32 / state.duration_ms.max(1) as f32 * 100.;
-        Some(
-            h_flex()
-                .flex_none()
-                .h(px(84.))
-                .px_5()
-                .gap_4()
-                .border_t_1()
-                .border_color(t.border)
-                .bg(t.popover)
-                .child(icon(LyttIcon::Smartphone).size_5())
-                .child(
-                    v_flex()
-                        .w(px(205.))
-                        .gap_1()
-                        .child(
-                            div()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_sm()
-                                .child(track.title.clone()),
-                        )
-                        .child(div().text_xs().text_color(t.muted_foreground).child(status)),
-                )
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_2()
-                        .text_xs()
-                        .child(crate::library::time(state.position_ms))
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Progress::new("phone-progress").small().value(progress)),
-                        )
-                        .child(crate::library::time(state.duration_ms)),
-                )
-                .child(
-                    Button::new("take-from-phone")
-                        .small()
-                        .primary()
-                        .label(if self.handoff.taking {
-                            "Connecting…"
-                        } else {
-                            "Continue here"
-                        })
-                        .disabled(!can_start || self.handoff.taking)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.take_from_phone(window, cx)),
-                        ),
-                )
-                .child(self.queue_toggle(cx))
-                .into_any_element(),
-        )
     }
 }

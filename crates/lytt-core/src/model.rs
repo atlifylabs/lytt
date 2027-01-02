@@ -194,6 +194,9 @@ pub struct LibraryState {
 impl Episode {
     /// The newer player wins, including a deliberate return to the beginning.
     pub fn resume_ms(&self) -> u64 {
+        if self.audio_category() == 0 {
+            return 0;
+        }
         if self.library.played_ms > self.library.phone_update_ms {
             self.library.position_ms
         } else if self.listened {
@@ -209,11 +212,14 @@ impl Episode {
     }
 
     pub fn in_progress(&self) -> bool {
-        !self.listened && self.playback_pos_secs > 0
+        self.audio_category() != 0 && !self.listened && self.playback_pos_secs > 0
     }
 
     /// Same categories as the phone catalog and Heim manifests.
     pub fn audio_category(&self) -> u8 {
+        if self.feed_kind == Some(FeedKind::Podcast) {
+            return 1;
+        }
         if let Some(category) = self.library.category {
             return category;
         }
@@ -231,7 +237,7 @@ impl Episode {
                 return 1;
             }
         }
-        u8::from(self.is_podcast_like())
+        0
     }
 
     /// True for podcasts, talk shows, YouTube episodes, and audiobooks

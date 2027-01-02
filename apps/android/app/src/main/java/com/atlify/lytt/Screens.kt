@@ -50,6 +50,8 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlaylistRemove
 import androidx.compose.material.icons.filled.Podcasts
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tune
@@ -102,6 +104,7 @@ private enum class MusicSubTab(val label: String) {
     SONGS("Songs"),
     ARTISTS("Artists"),
     ALBUMS("Albums"),
+    LIKED("Liked"),
 }
 
 private enum class PodcastSubTab(val label: String) {
@@ -216,7 +219,9 @@ fun MusicApp(
         return
     }
 
-    val playback by PlaybackController.state.collectAsState()
+    val localPlayback by PlaybackController.state.collectAsState()
+    val remotePlayback by PlaybackLink.remote.collectAsState()
+    val playback = remotePlayback ?: localPlayback
     LaunchedEffect(playback.stateVersion) {
         if (playback.stateVersion > 0L) onRefresh()
     }
@@ -540,7 +545,7 @@ fun MusicApp(
         Screen.ConfirmClearQueue -> {
             ConfirmScreen(
                 title = "Clear queue",
-                message = "Clear all ${playback.userQueue.size} tracks from the queue?",
+                message = "Clear the tracks you added to the queue? The current track and the list that follows will stay.",
                 actionLabel = "Clear",
                 onBack = { pop() },
                 onConfirm = {
@@ -786,30 +791,7 @@ fun MusicApp(
 
         // Mini-player bar + persistent 3-tab bottom bar (single crisp 2px structural rule each)
         val playingTrack = playback.currentTrack
-        val remote by SharedAudio.peer.collectAsState()
-        val sources by SharedAudio.sources.collectAsState()
-        val handedOff by SharedAudio.handedOff.collectAsState()
-        val handoff = remote?.takeIf {
-            !playback.isPlaying && (it.playing || it.offered || it.id == handedOff || playingTrack == null)
-        }
-        val match = remember(handoff?.id, tracks, sources) {
-            handoff?.let { p -> tracks.firstOrNull { SharedAudio.idOf(it) == p.id } }
-        }
-        if (handoff != null && match != null) {
-            val busy by SharedAudio.takingOver.collectAsState()
-            SolidRule()
-            Row(Modifier.fillMaxWidth().heightIn(min = 68.dp).padding(horizontal = Gutter),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Column(Modifier.weight(1f)) {
-                    TextMMD(match.title, style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    TextMMD("Computer · ${LibraryLogic.formatDuration(handoff.position)}", style = MaterialTheme.typography.bodySmall)
-                }
-                SecondaryButton(if (busy) "Connecting…" else "Continue here", Modifier, enabled = !busy) {
-                    SharedAudio.continueHere(app, match, handoff.id)
-                }
-            }
-        } else if (playingTrack != null) {
+        if (playingTrack != null) {
             SolidRule()
             MiniPlayerBar(
                 track = playingTrack,
@@ -894,18 +876,20 @@ private fun MusicTabScreen(
     onTrackActions: (Track) -> Unit,
     onDeleteTrack: (Track) -> Unit,
 ) {
-    val songs = remember(tracks, sort, status) {
-        LibraryLogic.sortTracks(LibraryLogic.filterTracks(tracks, CategoryFilter.MUSIC, status), sort)
+    val liked by PlaybackLink.likes.collectAsState()
+    val songs = remember(tracks, sort, status, subTab, liked) {
+        val items = if (subTab == MusicSubTab.LIKED) tracks.filter { PlaybackLink.key(it) in liked } else tracks
+        LibraryLogic.sortTracks(LibraryLogic.filterTracks(items, CategoryFilter.MUSIC, status), sort)
     }
     val groups = remember(tracks, subTab) {
         when (subTab) {
-            MusicSubTab.SONGS -> emptyList()
+            MusicSubTab.SONGS, MusicSubTab.LIKED -> emptyList()
             MusicSubTab.ARTISTS -> LibraryLogic.groupByArtists(tracks)
             MusicSubTab.ALBUMS -> LibraryLogic.groupByAlbums(tracks)
         }
     }
     var editing by remember { mutableStateOf(false) }
-    if (subTab != MusicSubTab.SONGS || songs.isEmpty()) editing = false
+    if ((subTab != MusicSubTab.SONGS && subTab != MusicSubTab.LIKED) || songs.isEmpty()) editing = false
     BackHandler(editing) { editing = false }
 
     Column(Modifier.fillMaxSize()) {
@@ -914,7 +898,7 @@ private fun MusicTabScreen(
                 IconButton(onClick = { editing = false }) { Icon(Icons.Filled.Check, "Done") }
             } else {
                 IconButton(onClick = onSearch) { Icon(Icons.Filled.Search, "Search") }
-                if (subTab == MusicSubTab.SONGS) {
+                if (subTab == MusicSubTab.SONGS || subTab == MusicSubTab.LIKED) {
                     IconButton(onClick = onSort) { Icon(Icons.Filled.Tune, "Sort") }
                     if (songs.isNotEmpty()) {
                         IconButton(onClick = { editing = true }) { Icon(Icons.Filled.Edit, "Edit") }
@@ -949,7 +933,7 @@ private fun MusicTabScreen(
         }
 
         when (subTab) {
-            MusicSubTab.SONGS -> {
+            MusicSubTab.SONGS, MusicSubTab.LIKED -> {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -978,7 +962,7 @@ private fun MusicTabScreen(
                 if (songs.isEmpty()) {
                     if (status == StatusFilter.OFFLINE) {
                         EmptyNote("No offline songs yet", action = "Filter & Sort", onAction = onSort)
-                    } else EmptyNote("No music yet")
+                    } else EmptyNote(if (subTab == MusicSubTab.LIKED) "No liked songs yet" else "No music yet")
                     return
                 }
 
@@ -1021,6 +1005,21 @@ private fun MusicTabScreen(
     }
 }
 
+@Composable
+private fun PodcastListingRow(entry: PodcastListing) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = Gutter, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        TextMMD(entry.show, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        TextMMD(entry.title, style = MaterialTheme.typography.titleMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        val ready = entry.status == "available" || entry.status == "failed"
+        val action = when (entry.status) {
+            "available" -> "Download on computer"
+            "failed" -> "Retry on computer"
+            else -> "Downloading on computer…"
+        }
+        SecondaryButton(action, enabled = ready) { PlaybackLink.send("episode", id = entry.id) }
+    }
+}
+
 /* ---- Tab 2: Podcasts (Episodes | Shows) ------------------------------------ */
 
 @Composable
@@ -1048,15 +1047,17 @@ private fun PodcastsTabScreen(
             sort,
         )
     }
-    val shows = remember(tracks) { LibraryLogic.groupByShows(tracks) }
+    val listings by PlaybackLink.episodes.collectAsState()
     var editing by remember { mutableStateOf(false) }
+    val available = if (!editing && status == StatusFilter.ALL) listings else emptyList()
+    val shows = remember(tracks) { LibraryLogic.groupByShows(tracks) }
     if (subTab != PodcastSubTab.EPISODES || episodes.isEmpty()) editing = false
     BackHandler(editing) { editing = false }
 
     val summary = buildList {
         if (status != StatusFilter.ALL) add(status.label)
         add(sort.label)
-        add("${episodes.size}")
+        add("${episodes.size + available.size}")
     }.joinToString(" · ")
 
     Column(Modifier.fillMaxSize()) {
@@ -1122,7 +1123,7 @@ private fun PodcastsTabScreen(
                 }
                 DottedDivider(inset = 0.dp)
 
-                if (episodes.isEmpty()) {
+                if (episodes.isEmpty() && available.isEmpty()) {
                     EmptyNote(
                         if (status != StatusFilter.ALL) "No episodes match this filter" else "No podcasts yet",
                         action = if (status != StatusFilter.ALL) "Filter & Sort" else null,
@@ -1132,6 +1133,10 @@ private fun PodcastsTabScreen(
                 }
 
                 ScrollList(Modifier.weight(1f), episodesState) {
+                    if (!editing) itemsIndexed(available, key = { _, e -> e.id }) { _, entry ->
+                        PodcastListingRow(entry)
+                        DottedDivider()
+                    }
                     itemsIndexed(episodes, key = { _, t -> t.path }) { idx, track ->
                         if (editing) {
                             EditLibraryRow(
@@ -1153,6 +1158,30 @@ private fun PodcastsTabScreen(
                 }
             }
             PodcastSubTab.SHOWS -> {
+                if (listings.isNotEmpty()) {
+                    val byShow = remember(listings) { listings.groupBy { it.show } }
+                    var expanded by remember { mutableStateOf<String?>(null) }
+                    val names = remember(shows, byShow) { (shows.map { it.title } + byShow.keys).distinct().sorted() }
+                    ScrollList(Modifier.weight(1f), showsState) {
+                        names.forEach { name ->
+                            item(key = "show:$name") {
+                                SecondaryButton(name, Modifier.fillMaxWidth()) {
+                                    if (name in byShow) expanded = if (expanded == name) null else name
+                                    else onOpenShow(name)
+                                }
+                            }
+                            if (expanded == name) {
+                                if (shows.any { it.title == name }) item {
+                                    SecondaryButton("Saved episodes", Modifier.fillMaxWidth()) { onOpenShow(name) }
+                                }
+                                itemsIndexed(byShow[name].orEmpty(), key = { _, e -> e.id }) { _, episode ->
+                                    PodcastListingRow(episode)
+                                }
+                            }
+                        }
+                    }
+                    return
+                }
                 if (shows.isEmpty()) {
                     EmptyNote("No shows yet")
                     return
@@ -2086,6 +2115,13 @@ private fun TrackActionsScreen(
         }
         DottedDivider(inset = 0.dp)
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            val likes by PlaybackLink.likes.collectAsState()
+            PlaybackLink.key(track).let { key ->
+                val liked = key in likes
+                ActionRow(if (liked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                    if (liked) "Remove from Liked" else "Like") { PlaybackLink.like(track) }
+                DottedDivider()
+            }
             if (track.copyInfo != null) {
                 OfflineButton(track, onRemove = { onConfirmAudio(null) })
                 DottedDivider()

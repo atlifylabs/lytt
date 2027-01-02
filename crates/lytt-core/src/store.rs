@@ -680,8 +680,8 @@ impl Store {
     pub fn latest(&self, limit: u32) -> Result<Vec<Episode>> {
         self.query_episodes(
             "WHERE e.feed_id IS NOT NULL AND f.kind NOT IN ('playlist', 'spotify') \
-             AND e.published_at IS NOT NULL \
-             ORDER BY e.published_at DESC, e.id DESC LIMIT ?1",
+             AND (e.published_at IS NOT NULL OR f.kind='podcast') \
+             ORDER BY COALESCE(e.published_at, e.created_at) DESC, e.id DESC LIMIT ?1",
             params![limit],
         )
     }
@@ -1364,6 +1364,22 @@ mod tests {
         let feeds = store.feeds().unwrap();
         assert_eq!(feeds[0].episode_count, 3);
         assert_eq!(feeds[0].new_count, 1);
+    }
+
+    #[test]
+    fn undated_podcasts_appear_before_downloading() {
+        let db = Store::open_in_memory().unwrap();
+        let feed = db
+            .insert_feed("https://example.com/feed", &meta("Show"))
+            .unwrap();
+        let mut entry = ep("a", "Undated episode", 0);
+        entry.published_at = None;
+        db.upsert_episodes(feed, &[entry], false).unwrap();
+        let episode = db.latest(10).unwrap().pop().unwrap();
+        assert_eq!(episode.title, "Undated episode");
+        assert_eq!(episode.audio_category(), 1);
+        assert!(db.library().unwrap().is_empty());
+        assert_eq!(db.podcast_cards().unwrap()[0].id, episode.id);
     }
 
     #[test]

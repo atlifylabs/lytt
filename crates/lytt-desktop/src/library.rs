@@ -213,24 +213,33 @@ impl Lytt {
         shuffle: bool,
         cx: &mut Context<Self>,
     ) {
-        let mut ids: Vec<_> = self
+        let ids: Vec<_> = self
             .episodes
             .iter()
             .filter(|e| e.local_path.is_some() || e.on_device() || e.library.stored)
             .map(|e| e.id)
             .collect();
-        if shuffle {
-            ids.shuffle(&mut rand::rng())
+        let shuffle = shuffle || (start.is_some() && self.player.shuffle);
+        let mut candidates = ids.clone();
+        if shuffle && start.is_none() {
+            candidates.shuffle(&mut rand::rng())
         }
         let first = start.or_else(|| {
-            ids.iter().copied().find(|id| {
+            candidates.iter().copied().find(|id| {
                 self.engine
                     .episode(*id)
                     .is_some_and(|e| self.player.catalog.availability(&e).preferred().is_some())
             })
         });
         if let Some(id) = first {
-            self.player.replace(ids, id);
+            let name = match self.selection {
+                Selection::Music => "Music",
+                Selection::Podcasts => "Podcasts",
+                Selection::Audiobooks => "Audiobooks",
+                Selection::Playlist(_) => "Playlist",
+                _ => "Library",
+            };
+            self.player.replace(ids, id, shuffle, name);
             self.panel.play_started();
         }
         cx.notify()
@@ -489,10 +498,26 @@ impl Lytt {
     }
 
     pub fn now_playing(&self, cx: &Context<Self>) -> AnyElement {
-        if let Some(player) = self.phone_player(cx) {
-            return player;
-        }
-        let offer = self.offer_button(cx);
+        let remote = self.player.remote.is_some();
+        let offer = remote.then(|| {
+            Button::new("take")
+                .ghost()
+                .small()
+                .label("Phone  ·  Play here")
+                .disabled(
+                    self.handoff.taking
+                        || self.player.current.as_ref().is_none_or(|track| {
+                            self.player
+                                .catalog
+                                .availability(track)
+                                .preferred()
+                                .is_none()
+                        }),
+                )
+                .tooltip("Move playback from phone to this computer")
+                .on_click(cx.listener(|this, _, w, cx| this.take_from_phone(w, cx)))
+                .into_any_element()
+        });
         let t = cx.theme();
         let current = self.player.current.as_ref();
         let view = &self.player.view;
@@ -519,13 +544,14 @@ impl Lytt {
         let repeat = Button::new("repeat")
             .small()
             .icon(icon(I::Repeat))
-            .tooltip(if self.player.repeat {
-                "Turn off repeat"
-            } else {
-                "Repeat queue"
+            .when(self.player.repeat == 2, |btn| btn.label("1"))
+            .tooltip(match self.player.repeat {
+                1 => "Repeat one track",
+                2 => "Turn off repeat",
+                _ => "Repeat queue",
             })
             .on_click(cx.listener(|this, _, _, cx| {
-                this.player.repeat = !this.player.repeat;
+                this.player.cycle_repeat();
                 cx.notify()
             }));
         let skip = |forward: bool| {
@@ -654,22 +680,42 @@ impl Lytt {
             .child(
                 h_flex()
                     .w(px(222.))
-                    .gap_2()
+                    .gap_1()
                     .justify_end()
-                    .child(if self.player.repeat {
+                    .child({
+                        let toggle = Button::new("shuffle")
+                            .small()
+                            .icon(icon(I::Shuffle))
+                            .tooltip(if self.player.shuffle {
+                                "Turn off shuffle"
+                            } else {
+                                "Shuffle"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.player.toggle_shuffle();
+                                cx.notify()
+                            }));
+                        if self.player.shuffle {
+                            toggle.primary()
+                        } else {
+                            toggle.ghost()
+                        }
+                    })
+                    .child(if self.player.repeat != 0 {
                         repeat.primary()
                     } else {
                         repeat.ghost()
                     })
                     .child(self.queue_toggle(cx))
-                    .child(icon(I::Volume).size_4())
-                    .child(
-                        div().w(px(96.)).child(
-                            Slider::new(&self.volume)
-                                .horizontal()
-                                .accessibility_label("Volume"),
-                        ),
-                    ),
+                    .when(!remote, |row| {
+                        row.child(icon(I::Volume).size_4()).child(
+                            div().w(px(72.)).child(
+                                Slider::new(&self.volume)
+                                    .horizontal()
+                                    .accessibility_label("Volume"),
+                            ),
+                        )
+                    }),
             )
             .into_any_element()
     }

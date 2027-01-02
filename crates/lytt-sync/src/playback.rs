@@ -7,10 +7,11 @@ use std::time::Instant;
 #[derive(Default)]
 pub(super) struct Live {
     state: Option<(Playing, Instant)>,
+    session: u64,
     pause: Option<String>,
 }
 
-fn valid(s: &Playing) -> bool {
+pub(super) fn valid(s: &Playing) -> bool {
     s.id.len() == 64
         && s.id.bytes().all(|b| b.is_ascii_hexdigit())
         && s.position_ms <= s.duration_ms
@@ -18,6 +19,15 @@ fn valid(s: &Playing) -> bool {
 }
 
 impl Live {
+    pub(super) fn current(&self) -> (u64, Option<Playing>) {
+        (
+            self.session,
+            self.state
+                .as_ref()
+                .filter(|(_, t)| t.elapsed() <= Duration::from_secs(5))
+                .map(|(p, _)| p.clone()),
+        )
+    }
     pub(super) fn using(&self, id: &str) -> bool {
         self.state.as_ref().is_some_and(|(track, stamp)| {
             track.id == id && track.playing && stamp.elapsed() <= Duration::from_secs(8)
@@ -56,6 +66,9 @@ impl LyttSyncNode {
             .is_some_and(|s| Some(&s.id) == pause.as_ref());
         if claimed {
             current = None;
+        }
+        if live.current().1.as_ref().map(|p| &p.id) != current.as_ref().map(|p| &p.id) {
+            live.session = listening::nonce();
         }
         live.state = current.map(|s| (s, Instant::now()));
         claimed

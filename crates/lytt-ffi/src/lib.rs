@@ -165,6 +165,41 @@ impl LyttNode {
                 offered: false,
             }))
     }
+    pub fn listening(&self, seen: i64, connected: bool) -> Result<String, LyttFfiError> {
+        let view = if connected {
+            self.rt
+                .block_on(self.node.listening(seen as u64))
+                .map_err(ffi_err)?
+        } else {
+            self.node.local_listening(seen as u64)
+        };
+        serde_json::to_string(&view).map_err(ffi_err)
+    }
+    pub fn change_lineup(&self, queue: String) -> Result<(), LyttFfiError> {
+        self.node
+            .edit_lineup(serde_json::from_str(&queue).map_err(ffi_err)?)
+            .map_err(ffi_err)
+    }
+    pub fn set_like(&self, id: String, liked: bool) -> Result<(), LyttFfiError> {
+        self.node.like(&id, liked).map_err(ffi_err)
+    }
+    pub fn control_player(&self, peer: String, command: String) -> Result<String, LyttFfiError> {
+        let action = serde_json::from_str(&command).map_err(ffi_err)?;
+        let answer = self
+            .rt
+            .block_on(self.node.command(&peer, action))
+            .map_err(ffi_err)?;
+        serde_json::to_string(&answer).map_err(ffi_err)
+    }
+    pub fn next_control(&self) -> String {
+        self.node
+            .next_control()
+            .and_then(|v| serde_json::to_string(&v).ok())
+            .unwrap_or_default()
+    }
+    pub fn finish_control(&self, serial: i64, ok: bool) {
+        self.node.complete_control(serial as u64, ok);
+    }
     pub fn peer_playback(&self, claim: String) -> Result<String, LyttFfiError> {
         let remote = self
             .rt

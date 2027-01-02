@@ -238,8 +238,8 @@ pub(crate) fn from_home(home: &Home, rt: Arc<Runtime>, data: &[u8]) -> Result<Tr
 pub struct Catalog {
     pub engine: Engine,
     pub home: Home,
-    node: LyttSyncNode,
-    rt: Arc<Runtime>,
+    pub(crate) node: LyttSyncNode,
+    pub(crate) rt: Arc<Runtime>,
     last_sync: Arc<Mutex<Option<Instant>>>,
     sync_lock: Arc<Mutex<()>>,
     phone: Arc<Mutex<Phone>>,
@@ -532,6 +532,12 @@ impl Catalog {
         {
             return Ok(());
         }
+        self.node.publish_episodes(
+            db.podcast_cards()?
+                .into_iter()
+                .map(crate::handoff::episode_card)
+                .collect(),
+        );
         let items = db.library()?;
         let paths = items
             .iter()

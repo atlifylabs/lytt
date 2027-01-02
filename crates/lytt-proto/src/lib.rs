@@ -160,6 +160,11 @@ pub enum WireRequest {
         id: String,
         revision: u64,
     },
+    // Append-only extensions. Older peers still understand Playback.
+    Listening {
+        known: u64,
+    },
+    PlayerControl(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +247,7 @@ pub enum WireResponse {
     CatalogUnchanged,
     Playback(Option<Playing>),
     Storage(StoragePlan),
+    Listening(String),
 }
 
 pub fn encode(msg: &SyncMessage) -> Result<Vec<u8>, ProtoError> {

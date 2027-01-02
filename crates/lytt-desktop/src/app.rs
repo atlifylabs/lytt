@@ -260,7 +260,7 @@ impl Lytt {
                         next_status != this.sync_status || next_peers != this.paired_peers;
                     this.sync_status = next_status;
                     this.paired_peers = next_peers;
-                    this.update_players(cx);
+
                     this.poll_storage(window, cx);
 
                     if this.pairing_ticket.is_some() {
@@ -303,7 +303,9 @@ impl Lytt {
                 if this
                     .update_in(cx, |this, window, cx| {
                         let id = this.player.id();
+                        this.update_players(window, cx);
                         if this.player.tick()
+                            || this.player.remote.is_some()
                             || (id.is_none() && this.seek.read(cx).value().start() > 0.)
                         {
                             if !this.dragging {
@@ -434,6 +436,7 @@ impl Lytt {
                 self.select(Selection::Feed(id), cx);
             }
             Event::EpisodesChanged => {
+                self.handoff.catalog_changed();
                 self.panel.invalidate(None);
                 self.player.refresh_active();
                 self.reload_episodes();
@@ -919,6 +922,7 @@ impl Render for Lytt {
         let search = self.search_modal(cx);
         div()
             .id("lytt")
+            .relative()
             .key_context("Lytt")
             .track_focus(&self.focus)
             .size_full()
@@ -937,6 +941,7 @@ impl Render for Lytt {
                     .children(panel),
             )
             .child(self.now_playing(cx))
+            .child(self.search_trigger(width, cx))
             .children(search)
     }
 }

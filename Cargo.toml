@@ -22,9 +22,9 @@ license = "Apache-2.0"
 repository = "https://github.com/atlifylabs/lytt"
 
 [workspace.dependencies]
-atlify-gpui = { git = "https://github.com/atlifylabs/sdk", rev = "017d3e95c59571501901cb88eeab1e2485a1b359", features = ["heim"] }
+atlify-gpui = { git = "https://github.com/atlifylabs/sdk", rev = "9f006f99d18c179b75170c9eeb531d053c0ba8f1", features = ["heim"] }
 # Development preview. Switch to the SDK release tag before shipping.
-atlify-heim = { git = "https://github.com/atlifylabs/sdk", rev = "017d3e95c59571501901cb88eeab1e2485a1b359" }
+atlify-heim = { git = "https://github.com/atlifylabs/sdk", rev = "9f006f99d18c179b75170c9eeb531d053c0ba8f1" }
 anyhow = "1"
 async-channel = "2"
 atlify-identity = { git = "https://github.com/atlifylabs/sdk", tag = "v0.1.0" }

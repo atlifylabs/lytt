@@ -205,15 +205,19 @@ impl Lytt {
                     .flex_1()
                     .text_xs()
                     .text_color(t.muted_foreground)
-                    .child(len.to_string()),
+                    .child(if current.is_some() {
+                        format!("{} / {}", self.player.split(), self.player.manual)
+                    } else {
+                        self.player.manual.to_string()
+                    }),
             )
-            .when(len > usize::from(current.is_some()), |row| {
+            .when(self.player.manual > usize::from(current.is_some()), |row| {
                 row.child(
                     Button::new("clear-queue")
                         .ghost()
                         .small()
                         .label("Clear")
-                        .tooltip("Clear queue and keep the current track")
+                        .tooltip("Clear explicitly queued tracks and keep playing the list")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.player.clear_queue();
                             cx.notify();
@@ -243,9 +247,46 @@ impl Lytt {
         } else {
             uniform_list(
                 "queue-list",
-                len,
+                len + usize::from(self.player.manual < len),
                 cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                    range.map(|i| this.queue_row(i, cx)).collect()
+                    let boundary = this.player.manual;
+                    range
+                        .map(|i| {
+                            if i == boundary && boundary < this.player.queue.len() {
+                                let name = if this.player.name.is_empty() {
+                                    "Up next".to_owned()
+                                } else {
+                                    format!("Next from {}", this.player.name)
+                                };
+                                return h_flex()
+                                    .w_full()
+                                    .h(px(60.))
+                                    .px_3()
+                                    .gap_2()
+                                    .border_t_1()
+                                    .border_color(cx.theme().border)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(
+                                                (this.player.queue.len() - boundary).to_string(),
+                                            ),
+                                    )
+                                    .into_any_element();
+                            }
+                            this.queue_row(i - usize::from(i > boundary), cx)
+                        })
+                        .collect()
                 }),
             )
             .track_scroll(&self.panel.scroll)
@@ -324,17 +365,9 @@ impl Lytt {
             index,
             title: title.clone(),
         };
-        let number = if current {
-            icon(I::AudioLines).size_4().into_any_element()
-        } else {
-            div()
-                .text_xs()
-                .text_color(t.muted_foreground)
-                .child((index + 1).to_string())
-                .into_any_element()
-        };
+        let cover = crate::sidebar::cover(track.image_path.as_deref(), &track.title, 34., cx);
         h_flex()
-            .id(("queued", id as u64))
+            .id(("queued", index))
             .h(px(60.))
             .w_full()
             .gap_2()
@@ -342,36 +375,46 @@ impl Lytt {
             .pr_2()
             .when(current, |r| r.bg(t.list_active))
             .hover(|s| s.bg(hover))
-            .on_drag(drag, move |drag, _, window, cx| {
-                cx.new(|cx| {
-                    DragTrack::scroll_at_edges(scroll.clone(), window, cx);
-                    drag.clone()
+            .when(!current, |row| {
+                row.on_drag(drag, move |drag, _, window, cx| {
+                    cx.new(|cx| {
+                        DragTrack::scroll_at_edges(scroll.clone(), window, cx);
+                        drag.clone()
+                    })
                 })
+                .drag_over::<DragTrack>(move |style, drag, _, _| {
+                    let s = style.cursor_grabbing();
+                    match drag.index.cmp(&index) {
+                        std::cmp::Ordering::Equal => s,
+                        std::cmp::Ordering::Greater => {
+                            s.bg(hover).border_t_2().border_color(accent)
+                        }
+                        std::cmp::Ordering::Less => s.bg(hover).border_b_2().border_color(accent),
+                    }
+                })
+                .on_drop(cx.listener(move |this, drag: &DragTrack, _, cx| {
+                    this.player.reorder(drag.id, id);
+                    cx.notify();
+                }))
             })
-            .drag_over::<DragTrack>(move |style, drag, _, _| {
-                let s = style.cursor_grabbing();
-                match drag.index.cmp(&index) {
-                    std::cmp::Ordering::Equal => s,
-                    std::cmp::Ordering::Greater => s.bg(hover).border_t_2().border_color(accent),
-                    std::cmp::Ordering::Less => s.bg(hover).border_b_2().border_color(accent),
-                }
-            })
-            .on_drop(cx.listener(move |this, drag: &DragTrack, _, cx| {
-                this.player.reorder(drag.id, id);
-                cx.notify();
-            }))
-            .child(
+            .child(if current {
+                h_flex()
+                    .w_4()
+                    .child(icon(I::AudioLines).size_4())
+                    .into_any_element()
+            } else {
                 h_flex()
                     .id(("grip", id as u64))
-                    .gap_2()
+                    .w_4()
                     .h_full()
                     .cursor_grab()
                     .tooltip(|w, cx| {
                         gpui_kit::component::tooltip::Tooltip::new("Drag to reorder").build(w, cx)
                     })
                     .child(drag_grip(t.muted_foreground))
-                    .child(h_flex().w_5().justify_center().child(number)),
-            )
+                    .into_any_element()
+            })
+            .child(cover)
             .child(
                 v_flex()
                     .id(("queued-title", id as u64))

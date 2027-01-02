@@ -23,14 +23,20 @@ internal data class DevicePlan(
     val manageable: Boolean,
     val pairing: String,
 ) {
-    val bytes get() = limit.toLong() * 1024 * 1024
-    val label get() = if (limit < 1024) "$limit MiB" else "${limit / 1024} GiB"
+    val bytes get() = decimal[limit] ?: (limit.toLong() * 1024 * 1024)
+    val label get() = when {
+        bytes < 1_000_000_000 -> "${bytes / 1_000_000} MB"
+        bytes % 1_000_000_000 == 0L -> "${bytes / 1_000_000_000} GB"
+        else -> java.lang.String.format(java.util.Locale.ROOT, "%.2f GB", bytes / 1e9)
+    }
     fun json() = JSONObject().put("device", device).put("revision", revision)
         .put("automatic", automatic).put("limit_mib", limit).put("backup_all", backup)
         .put("manageable", manageable).put("pairing", pairing).toString()
 
     companion object {
-        val limits = listOf(256, 512, 1024, 2048, 4096, 8192, 16384)
+        private val decimal = listOf(250, 500, 1000, 2000, 3000, 4000, 5000, 6000, 8000, 10000, 15000, 20000, 30000, 50000, 100000)
+            .associate { mb -> val bytes = mb * 1_000_000L; (bytes / 1_048_576).toInt() to bytes }
+        val limits = decimal.keys.toList()
         fun parse(text: String) = JSONObject(text).let {
             DevicePlan(it.getString("device"), it.getLong("revision"), it.getBoolean("automatic"),
                 it.getInt("limit_mib"), it.getBoolean("backup_all"), it.getBoolean("manageable"), it.optString("pairing"))
@@ -54,6 +60,23 @@ internal fun StorageScreen(connected: Boolean, onBack: () -> Unit) {
             SharedAudio.refreshStorage(app, connected)
             delay(4000L)
         }
+    }
+    var choosing by remember { mutableStateOf(false) }
+    if (choosing && plan != null) {
+        BackHandler { choosing = false }
+        EinkScreen(title = "Download limit", onBack = { choosing = false }) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                DevicePlan.limits.forEach { key ->
+                    val option = plan.copy(limit = key)
+                    if (plan.limit == key) PrimaryButton(option.label, Modifier.fillMaxWidth()) { choosing = false }
+                    else SecondaryButton(option.label, Modifier.fillMaxWidth(), !busy && (!remote || plan.manageable)) {
+                        SharedAudio.updateStorage(app, option, remote)
+                        choosing = false
+                    }
+                }
+            }
+        }
+        return
     }
     confirm?.let { (next, explanation) ->
         BackHandler { confirm = null }
@@ -91,18 +114,9 @@ internal fun StorageScreen(connected: Boolean, onBack: () -> Unit) {
                     "Save available tracks on the $target up to ${plan.label}? This keeps existing files and skips removed downloads."
                 else SharedAudio.updateStorage(app, plan.copy(automatic = false), remote)
             }
-            val index = DevicePlan.limits.indexOf(plan.limit)
-            Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SecondaryButton("−", Modifier.width(62.dp), editable && index > 0) {
-                    SharedAudio.updateStorage(app, plan.copy(limit = DevicePlan.limits[index - 1]), remote)
-                }
-                Column(Modifier.weight(1f)) {
-                    TextMMD("Download limit", style = MaterialTheme.typography.bodySmall)
-                    TextMMD(plan.label, style = MaterialTheme.typography.titleMedium)
-                }
-                SecondaryButton("+", Modifier.width(62.dp), editable && index < DevicePlan.limits.lastIndex) {
-                    SharedAudio.updateStorage(app, plan.copy(limit = DevicePlan.limits[index + 1]), remote)
-                }
+            Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                TextMMD("Download limit", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                SecondaryButton(plan.label, Modifier.width(124.dp), editable) { choosing = true }
             }
             if (!remote && plan.automatic && status.isNotEmpty()) Detail(status)
             Detail(if (remote) "Counts local library files. Reducing the limit never deletes tracks."
